@@ -197,12 +197,12 @@ class SupportsStagesDialog(QDialog):
             "Construction Stages",
         )
 
-        for rec in self.geotextiles:
-            self.geo_table.add_record(rec)
-        for rec in self.pile_rows:
-            self.pile_table.add_record(rec)
-        for rec in self.stages:
-            self.stage_table.add_record(rec)
+        for geo in self.geotextiles:
+            self.geo_table.add_record(geo)
+        for pile in self.pile_rows:
+            self.pile_table.add_record(pile)
+        for stage in self.stages:
+            self.stage_table.add_record(stage)
 
         layout.addWidget(tabs, 1)
         btns = QDialogButtonBox(

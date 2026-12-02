@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QDoubleSpinBox
+from PySide6.QtWidgets import QDoubleSpinBox, QTableWidget
 
 
 def _dspin(
@@ -16,3 +16,9 @@ def _dspin(
     if suffix:
         sp.setSuffix(f" {suffix}")
     return sp
+
+
+def _cell_text(table: QTableWidget, row: int, col: int) -> str:
+    """Return text of ``table.item(row, col)``, or empty string if unset."""
+    item = table.item(row, col)
+    return item.text() if item is not None else ""

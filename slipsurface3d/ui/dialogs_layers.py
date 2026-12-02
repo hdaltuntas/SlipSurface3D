@@ -169,7 +169,7 @@ class WeakLayersPiezoDialog(QDialog):
             ("− Remove", on_remove),
         ):
             btn = QPushButton(text)
-            btn.clicked.connect(slot)  # type: ignore[arg-type]
+            btn.clicked.connect(slot)
             row.addWidget(btn)
         row.addStretch(1)
         return row

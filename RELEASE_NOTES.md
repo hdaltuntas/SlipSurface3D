@@ -46,7 +46,7 @@ First public pre-release of the standalone 3D companion to SlipSurfaceIQ-LE. Lic
 
 ## Geometry, loads, and exchange
 - Lossless 2D `.slp.json` importer and extruder (`import_2d_project`) compatible with SlipSurfaceIQ-LE.
-- Ten constitutive models including 3D dip / dip-direction anisotropic bedding.
+- Twelve constitutive models including 3D dip / dip-direction anisotropic bedding, tabulated shear/normal (`SN`), and infinite strength (`INF`).
 - 3D patch/point loads, discrete reinforcement bolts, automatic bolt-pattern generator, and tension cracks.
 - 2D↔3D cross-section slicer and $F_{3D}/F_{2D}$ end-effect analyzer. The extracted section carries weak layers, piezometric surfaces, staged fills and the design-standard load factors of the 3D model.
 - ESRI ASCII DEM, XYZ/CSV, binary/ASCII STL, Wavefront OBJ, and 3D DXF (`3DFACE`) exchange.

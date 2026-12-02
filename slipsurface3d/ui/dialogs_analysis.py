@@ -475,13 +475,14 @@ class ColumnDataDialog(QDialog):
         with open(fn, "w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             headers = [
-                self.table.horizontalHeaderItem(c).text() for c in range(self.table.columnCount())
+                (hdr.text() if (hdr := self.table.horizontalHeaderItem(c)) is not None else "")
+                for c in range(self.table.columnCount())
             ]
             writer.writerow(headers)
             for r in range(self.table.rowCount()):
                 writer.writerow(
                     [
-                        self.table.item(r, c).text() if self.table.item(r, c) else ""
+                        item.text() if (item := self.table.item(r, c)) is not None else ""
                         for c in range(self.table.columnCount())
                     ]
                 )
