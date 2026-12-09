@@ -1,6 +1,12 @@
 # SlipSurfaceIQ-3D — Benchmark Verification Documentation
 
-This document records the analytical and published three-dimensional limit-equilibrium verification suite executed by `scripts/audit_verification_3d.py`.
+This document records the analytical and published three-dimensional limit-equilibrium verification
+suite. The results can be reproduced with the Rust benchmark tests and the `verify` example:
+
+```bash
+cargo test --release -p slipsurface3d
+cargo run --release -p slipsurface3d --example verify
+```
 
 ## 1. Closed-Form $\phi = 0$ 3D Spherical Cap (Baligh & Azzouz 1975; Hungr 1987)
 

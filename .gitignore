@@ -1,15 +1,16 @@
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.eggs/
-build/
-dist/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.venv/
-venv/
-*.vtk
-*.vtp
-*.vtu
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Generated exchange/report files
+*.stl
+*.obj
+*.dxf
+*.asc
+*.pdf
+*.png
