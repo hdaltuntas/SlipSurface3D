@@ -75,21 +75,23 @@ struct Camera {
 
 impl Camera {
     fn project(&self, p: [f64; 3]) -> Option<(Pos2, f64)> {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return None;
+        }
         let v = [p[0] - self.eye[0], p[1] - self.eye[1], p[2] - self.eye[2]];
         let x = dot(v, self.right);
         let y = dot(v, self.up);
         let z = dot(v, self.forward);
-        if z <= 0.05 {
+        if !z.is_finite() || z <= 0.05 {
             return None;
         }
         let f = self.focal;
-        Some((
-            Pos2::new(
-                self.center.x + (x * f / z) as f32,
-                self.center.y - (y * f / z) as f32,
-            ),
-            z,
-        ))
+        let sx = self.center.x + (x * f / z) as f32;
+        let sy = self.center.y - (y * f / z) as f32;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        Some((Pos2::new(sx, sy), z))
     }
 }
 
@@ -533,18 +535,31 @@ impl ViewportState {
             }
         }
 
-        // Painter's algorithm.
+        // Painter's algorithm — emit directly as egui::Mesh to avoid epaint's
+        // Path::add_line_loop miter-normal explosion on acute/edge-on 3D triangles.
         scene.tris.sort_by(|a, b| {
             b.depth
                 .partial_cmp(&a.depth)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        for tri in &scene.tris {
-            painter.add(egui::Shape::convex_polygon(
-                tri.pts.to_vec(),
-                tri.color,
-                Stroke::NONE,
-            ));
+        const MAX_TRIS_PER_MESH: usize = 20_000;
+        for chunk in scene.tris.chunks(MAX_TRIS_PER_MESH) {
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices.reserve(chunk.len() * 3);
+            mesh.indices.reserve(chunk.len() * 3);
+            for tri in chunk {
+                if !tri.pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+                    continue;
+                }
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(tri.pts[0], tri.color);
+                mesh.colored_vertex(tri.pts[1], tri.color);
+                mesh.colored_vertex(tri.pts[2], tri.color);
+                mesh.add_triangle(base, base + 1, base + 2);
+            }
+            if !mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
         }
         for line in &scene.lines {
             painter.line_segment([line.a, line.b], Stroke::new(line.width, line.color));
@@ -633,7 +648,7 @@ impl ViewportState {
         let span = (vmax - vmin).max(1e-9);
         let hx = 0.5 * cols.dx;
         let hy = 0.5 * cols.dy;
-        let mut local_tris: Vec<Tri> = Vec::new();
+        let light_dir = norm([0.4, -0.6, 0.8]);
         for i in 0..cols.n() {
             let t = if self.scalar_field == 6 {
                 let nmat = res.columns.materials.len().max(1) as f64;
@@ -651,13 +666,34 @@ impl ViewportState {
             let y = cols.y[i];
             let zb = cols.z_base[i];
             let zt = cols.z_top[i];
-            let dzx = cols.dz_dx[i];
-            let dzy = cols.dz_dy[i];
+            if !x.is_finite() || !y.is_finite() || !zb.is_finite() || !zt.is_finite() {
+                continue;
+            }
+            let dzx = if cols.dz_dx[i].is_finite() {
+                cols.dz_dx[i]
+            } else {
+                0.0
+            };
+            let dzy = if cols.dz_dy[i].is_finite() {
+                cols.dz_dy[i]
+            } else {
+                0.0
+            };
+            let max_dev = (hx.max(hy) * 2.0).max(cols.h[i].abs());
+            let base_corner_z = |dx_c: f64, dy_c: f64| -> f64 {
+                let z_surf = cols.surface.z_at(x + dx_c, y + dy_c);
+                let z_raw = if z_surf.is_finite() {
+                    z_surf
+                } else {
+                    zb + dzx * dx_c + dzy * dy_c
+                };
+                z_raw.clamp(zb - max_dev, zt)
+            };
             let corners = [
-                [x - hx, y - hy, zb + dzx * -hx + dzy * -hy],
-                [x + hx, y - hy, zb + dzx * hx + dzy * -hy],
-                [x + hx, y + hy, zb + dzx * hx + dzy * hy],
-                [x - hx, y + hy, zb + dzx * -hx + dzy * hy],
+                [x - hx, y - hy, base_corner_z(-hx, -hy)],
+                [x + hx, y - hy, base_corner_z(hx, -hy)],
+                [x + hx, y + hy, base_corner_z(hx, hy)],
+                [x - hx, y + hy, base_corner_z(-hx, hy)],
             ];
             let top = [
                 [x - hx, y - hy, zt],
@@ -676,22 +712,16 @@ impl ViewportState {
                 [2, 3, 7, 6],
                 [3, 0, 4, 7],
             ];
-            let light = 0.7;
-            let shaded = shade(color, light);
             for f in faces {
                 let p = [verts[f[0]], verts[f[1]], verts[f[2]], verts[f[3]]];
-                add_quad_colored(&mut local_tris, cam, p, shaded);
+                let n = norm(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+                let shaded = shade(color, dot(n, light_dir).abs());
+                add_quad_colored(&mut scene.tris, cam, p, shaded);
             }
             if let Some((pos, depth)) = cam.project([x, y, zt]) {
                 scene.columns.push((i, pos, depth));
             }
         }
-        local_tris.sort_by(|a, b| {
-            b.depth
-                .partial_cmp(&a.depth)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        scene.tris.extend(local_tris);
 
         if self.show_forces {
             self.add_force_arrows(scene, cam, res, method);
