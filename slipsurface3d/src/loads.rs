@@ -71,15 +71,19 @@ impl PatchLoad3D {
             self.q2 = Some(self.q1);
         }
     }
+    /// `q1` acts at `x1` and `q2` at `x2`, in whichever order they are given.
     pub fn pressure_at(&self, x: f64, y: f64) -> f64 {
-        if x >= self.x1 && x <= self.x2 && y >= self.y1 && y <= self.y2 {
-            let span = (self.x2 - self.x1).max(1e-12);
-            let t = ((x - self.x1) / span).clamp(0.0, 1.0);
-            let q2 = self.q2.unwrap_or(self.q1);
-            self.q1 + t * (q2 - self.q1)
+        let within = |v: f64, a: f64, b: f64| v >= a.min(b) && v <= a.max(b);
+        if !within(x, self.x1, self.x2) || !within(y, self.y1, self.y2) {
+            return 0.0;
+        }
+        let span = self.x2 - self.x1;
+        let t = if span.abs() > 1e-12 {
+            ((x - self.x1) / span).clamp(0.0, 1.0)
         } else {
             0.0
-        }
+        };
+        self.q1 + t * (self.q2.unwrap_or(self.q1) - self.q1)
     }
     pub fn unit_direction_xyz(&self) -> [f64; 3] {
         let pl = self.plunge_deg.to_radians();
@@ -363,8 +367,10 @@ impl Default for BoltPatternSpec3D {
 pub fn generate_bolt_pattern_3d(
     ground_z_fn: &dyn Fn(f64, f64) -> f64,
     spec: &BoltPatternSpec3D,
-) -> Vec<Bolt3D> {
-    assert!(spec.length_m > 0.0 && spec.spacing_x > 0.0 && spec.spacing_y > 0.0);
+) -> Result<Vec<Bolt3D>, String> {
+    if !(spec.length_m > 0.0 && spec.spacing_x > 0.0 && spec.spacing_y > 0.0) {
+        return Err("Bolt pattern length and spacings must be positive.".into());
+    }
     let x0 = spec.x_min.min(spec.x_max);
     let x1 = spec.x_min.max(spec.x_max);
     let y0 = spec.y_min.min(spec.y_max);
@@ -416,7 +422,7 @@ pub fn generate_bolt_pattern_3d(
             idx += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -518,6 +524,9 @@ impl GeotextileSheet3D {
     }
     /// Strip centre lines as (a, b, width).
     pub fn strip_segments(&self) -> Vec<([f64; 3], [f64; 3], f64)> {
+        if self.strip_spacing.is_nan() || self.strip_spacing <= 0.0 {
+            return Vec::new();
+        }
         let az = self.azimuth_deg.to_radians();
         let d = [az.cos(), az.sin()];
         let n = [-d[1], d[0]];
@@ -539,7 +548,8 @@ impl GeotextileSheet3D {
             ];
             let mut t0 = f64::NEG_INFINITY;
             let mut t1 = f64::INFINITY;
-            for (axis, (b_lo, b_hi)) in [(0usize, (self.x1, self.x2)), (1, (self.y1, self.y2))] {
+            for (axis, (a, b)) in [(0usize, (self.x1, self.x2)), (1, (self.y1, self.y2))] {
+                let (b_lo, b_hi) = (a.min(b), a.max(b));
                 if d[axis].abs() < 1e-12 {
                     if !(b_lo - 1e-9 <= origin[axis] && origin[axis] <= b_hi + 1e-9) {
                         t0 = 1.0;
@@ -650,6 +660,9 @@ impl Default for PileRow3D {
 
 impl PileRow3D {
     pub fn pile_positions(&self) -> Vec<[f64; 2]> {
+        if self.spacing.is_nan() || self.spacing <= 0.0 {
+            return Vec::new();
+        }
         let row_len = ((self.x2 - self.x1).powi(2) + (self.y2 - self.y1).powi(2)).sqrt();
         let n = ((row_len / self.spacing + 1e-9).floor() as usize) + 1;
         if n == 1 || row_len < 1e-9 {

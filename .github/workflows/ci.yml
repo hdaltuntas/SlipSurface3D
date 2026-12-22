@@ -29,8 +29,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check core
         run: cargo check -p slipsurface3d --all-targets
-      - name: Test core
-        run: cargo test --release -p slipsurface3d
+      - name: Test
+        run: cargo test --release --workspace
       - name: Build workspace
         run: cargo build --release --workspace
       - name: Headless verification

@@ -233,10 +233,20 @@ pub fn solve_seepage_3d(
     let mut seep_clamped = vec![vec![false; ny]; nx];
     let mut head = vec![vec![vec![0.0; nz]; ny]; nx];
 
+    // Start from a head varying linearly between the two end conditions.
+    let left = h_xmin.or(h_xmax).unwrap_or(model.z_min);
+    let right = h_xmax.or(h_xmin).unwrap_or(model.z_min);
+    for i in 0..nx {
+        for j in 0..ny {
+            let guess = left + (right - left) * i as f64 / (nx - 1) as f64;
+            head[i][j].fill(guess.min(zg[i][j]));
+        }
+    }
+
     // Gauss-Seidel SOR on the 7-point stencil.
     for _outer in 0..5 {
         let mut h = head.clone();
-        for _sweep in 0..400 {
+        for _sweep in 0..5000 {
             let mut max_delta = 0.0f64;
             for i in 0..nx {
                 for j in 0..ny {
@@ -246,20 +256,18 @@ pub fn solve_seepage_3d(
                             h[i][j][k] = h[i][j][kt];
                             continue;
                         }
-                        if i == 0 {
-                            if let Some(hb) = h_xmin {
-                                h[i][j][k] = hb.min(zg[i][j]);
-                                continue;
-                            }
-                        }
-                        if i == nx - 1 {
-                            if let Some(hb) = h_xmax {
-                                h[i][j][k] = hb.min(zg[i][j]);
-                                continue;
-                            }
-                        }
-                        if k == kt && seep_clamped[i][j] {
-                            h[i][j][k] = zg[i][j];
+                        // Fixed heads. Their first assignment counts as a change,
+                        // or a sweep that only imposed them would look converged.
+                        let fixed = if i == 0 && h_xmin.is_some() {
+                            h_xmin.map(|hb| hb.min(zg[i][j]))
+                        } else if i == nx - 1 && h_xmax.is_some() {
+                            h_xmax.map(|hb| hb.min(zg[i][j]))
+                        } else {
+                            (k == kt && seep_clamped[i][j]).then_some(zg[i][j])
+                        };
+                        if let Some(value) = fixed {
+                            max_delta = max_delta.max((value - h[i][j][k]).abs());
+                            h[i][j][k] = value;
                             continue;
                         }
                         let mut diag = 0.0;

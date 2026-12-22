@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -447,6 +448,129 @@ impl Project3D {
         self.profile_regions.clear();
     }
 
+    /// Every place that refers to a material by name, with a description of it.
+    fn material_refs_mut(&mut self) -> Vec<(String, &mut String)> {
+        let mut refs: Vec<(String, &mut String)> = Vec::new();
+        for (name, _) in &mut self.layers {
+            refs.push(("A layer".into(), name));
+        }
+        for region in &mut self.profile_regions {
+            refs.push(("An extruded region".into(), &mut region.material));
+        }
+        for bh in &mut self.boreholes {
+            for layer in &mut bh.layers {
+                refs.push((format!("Borehole {}", bh.name), &mut layer.material));
+            }
+        }
+        for wl in &mut self.weak_layers {
+            refs.push((format!("Weak layer {}", wl.name), &mut wl.material));
+        }
+        for stage in &mut self.stages {
+            if !stage.fill_material.is_empty() {
+                refs.push((format!("Stage {}", stage.name), &mut stage.fill_material));
+            }
+        }
+        for (name, _) in &mut self.stage_fills {
+            refs.push(("A stage fill".into(), name));
+        }
+        refs
+    }
+
+    fn repoint_material(&mut self, old: &str, new: &str) -> usize {
+        let mut moved = 0;
+        for (_, name) in self.material_refs_mut() {
+            if name == old {
+                *name = new.to_string();
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    /// Rename a material together with every reference to it.
+    pub fn rename_material(&mut self, index: usize, new_name: &str) -> Result<(), String> {
+        if new_name.trim().is_empty() {
+            return Err("A material needs a name.".into());
+        }
+        if self
+            .materials
+            .iter()
+            .enumerate()
+            .any(|(i, m)| i != index && m.name == new_name)
+        {
+            return Err(format!("A material named {new_name:?} already exists."));
+        }
+        let old = std::mem::replace(&mut self.materials[index].name, new_name.to_string());
+        self.repoint_material(&old, new_name);
+        Ok(())
+    }
+
+    /// Remove a material. References to it move to the first remaining
+    /// material, whose name is returned when that happened.
+    pub fn remove_material(&mut self, index: usize) -> Option<String> {
+        if self.materials.len() <= 1 || index >= self.materials.len() {
+            return None;
+        }
+        let old = self.materials.remove(index).name;
+        let new = self.materials[0].name.clone();
+        (self.repoint_material(&old, &new) > 0).then_some(new)
+    }
+
+    /// Rename a support type together with the bolts that use it.
+    pub fn rename_support_type(&mut self, index: usize, new_name: &str) -> Result<(), String> {
+        if new_name.trim().is_empty() {
+            return Err("A support type needs a name.".into());
+        }
+        if self
+            .support_types
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != index && s.name == new_name)
+        {
+            return Err(format!("A support type named {new_name:?} already exists."));
+        }
+        let old = std::mem::replace(&mut self.support_types[index].name, new_name.to_string());
+        for bolt in self.bolts.iter_mut().filter(|b| b.kind == old) {
+            bolt.kind = new_name.to_string();
+        }
+        Ok(())
+    }
+
+    /// Checks that only matter once the project is analysed, so that an
+    /// unfinished model can still be saved and reopened.
+    fn validate_for_analysis(&self) -> Result<(), String> {
+        let names = self.material_names();
+        for (owner, name) in self.clone().material_refs_mut() {
+            if !names.contains(name) {
+                return Err(format!("{owner} uses the unknown material {name:?}."));
+            }
+        }
+        for m in self.materials.iter().filter(|m| m.model == "SN") {
+            let mut sn: Vec<f64> = m.sn_table.iter().map(|p| p[0]).collect();
+            sn.sort_by(f64::total_cmp);
+            if sn.len() < 2 || sn.windows(2).any(|w| w[1] <= w[0]) {
+                return Err(format!(
+                    "Material {:?}: the shear/normal table needs at least two points with distinct σn.",
+                    m.name
+                ));
+            }
+        }
+        let positive = |v: f64| v > 0.0;
+        if !self.geotextiles.iter().all(|g| positive(g.strip_spacing)) {
+            return Err("Geotextile strip spacing must be positive.".into());
+        }
+        if !self.pile_rows.iter().all(|p| positive(p.spacing)) {
+            return Err("Pile row spacing must be positive.".into());
+        }
+        let sc = &self.surface_config;
+        if sc.mode == "search" && sc.surface_kind == "wedge" {
+            return Err(
+                "Wedge surfaces cannot be searched: define the planes and use mode 'user'.".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, require_geometry: bool) -> Result<(), String> {
         if self.x_max <= self.x_min || self.y_max <= self.y_min {
             return Err("Model domain bounds require x_max > x_min and y_max > y_min.".into());
@@ -549,6 +673,9 @@ impl Project3D {
                 ));
             }
         }
+        if require_geometry {
+            self.validate_for_analysis()?;
+        }
         Ok(())
     }
 
@@ -602,7 +729,13 @@ impl Project3D {
         apply_design_to_materials(mats, &self.design)
     }
 
+    /// Loads and supports of the active stage with design factors applied.
     pub fn build_loads(&self) -> LoadSet3D {
+        apply_design_to_loads(self.characteristic_loads(), &self.design)
+    }
+
+    /// Loads and supports of the active stage as entered (unfactored).
+    pub fn characteristic_loads(&self) -> LoadSet3D {
         let stage = self.active_stage;
         let type_map: std::collections::HashMap<&str, &SupportType3D> = self
             .support_types
@@ -643,7 +776,7 @@ impl Project3D {
                 }
             }
         }
-        let loads = LoadSet3D {
+        LoadSet3D {
             patch_loads: self
                 .patch_loads
                 .iter()
@@ -658,15 +791,21 @@ impl Project3D {
                 .collect(),
             bolts,
             tension_crack: self.tension_crack.clone(),
-        };
-        apply_design_to_loads(loads, &self.design)
+        }
     }
 
     pub fn build_column_options(&self, kv_override: Option<f64>) -> Result<ColumnOptions, String> {
         let a = &self.analysis;
         let mut pore = a.pore_mode.clone();
         let mut pore_fn = None;
-        if pore == "water_table" && self.water_table.is_none() && self.piezo_surfaces.is_empty() {
+        // Borehole water levels count while the model is built from the boreholes.
+        let borehole_water =
+            self.ground.is_none() && self.boreholes.iter().any(|b| b.water_z.is_some());
+        if pore == "water_table"
+            && self.water_table.is_none()
+            && self.piezo_surfaces.is_empty()
+            && !borehole_water
+        {
             pore = "none".into();
         } else if pore == "grid" {
             let grid = PorePressureGrid3D::new(&self.pore_grid, a.gamma_w)?;
@@ -783,91 +922,71 @@ impl Project3D {
         }
         let get = |key: &str| v.get(key).cloned().unwrap_or(Value::Null);
         let domain = get("domain");
-        let num = |obj: &Value, key: &str, default: f64| {
-            obj.get(key).and_then(|x| x.as_f64()).unwrap_or(default)
+        let num = |obj: &Value, key: &str, default: f64| match obj.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(x) => x
+                .as_f64()
+                .ok_or_else(|| format!("Invalid number for domain.{key}.")),
         };
         let ground = match get("ground") {
             Value::Null => None,
             g => Some(horizon_from_value(&g)?),
         };
-        let layers_v = get("layers");
         let mut layers = Vec::new();
-        if let Some(arr) = layers_v.as_array() {
-            for item in arr {
-                let mat = item
-                    .get("material")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let h = item.get("horizon").ok_or("layer missing horizon")?;
-                layers.push((mat, horizon_from_value(h)?));
-            }
+        for item in &section::<Vec<Value>>(v, "layers")? {
+            let mat = item
+                .get("material")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let h = item.get("horizon").ok_or("layer missing horizon")?;
+            layers.push((mat, horizon_from_value(h)?));
         }
         let water_table = match get("water_table") {
             Value::Null => None,
             w => Some(horizon_from_value(&w)?),
         };
-        let piezo_v = get("piezo_surfaces");
         let mut piezo = Vec::new();
-        if let Some(arr) = piezo_v.as_array() {
-            for item in arr {
-                let n = item
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let h = item.get("horizon").ok_or("piezo missing horizon")?;
-                piezo.push((n, horizon_from_value(h)?));
-            }
+        for item in &section::<Vec<Value>>(v, "piezo_surfaces")? {
+            let n = item
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let h = item.get("horizon").ok_or("piezo missing horizon")?;
+            piezo.push((n, horizon_from_value(h)?));
         }
-        let pore_grid: Vec<[f64; 4]> = get("pore_grid")
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|row| {
-                        let r = row.as_array()?;
-                        if r.len() < 4 {
-                            return None;
-                        }
-                        Some([
-                            r[0].as_f64()?,
-                            r[1].as_f64()?,
-                            r[2].as_f64()?,
-                            r[3].as_f64()?,
-                        ])
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A section that is present but unreadable is an error: replacing it
+        // with defaults would lose the data on the next save.
         let p = Project3D {
-            summary: serde_json::from_value(get("summary")).unwrap_or_default(),
-            materials: serde_json::from_value(get("materials"))
-                .unwrap_or_else(|_| vec![MaterialSpec3D::default()]),
-            x_min: num(&domain, "x_min", 0.0),
-            x_max: num(&domain, "x_max", 55.0),
-            y_min: num(&domain, "y_min", 0.0),
-            y_max: num(&domain, "y_max", 40.0),
-            z_min: num(&domain, "z_min", -10.0),
+            summary: section(v, "summary")?,
+            materials: section::<Option<Vec<MaterialSpec3D>>>(v, "materials")?
+                .unwrap_or_else(|| vec![MaterialSpec3D::default()]),
+            x_min: num(&domain, "x_min", 0.0)?,
+            x_max: num(&domain, "x_max", 55.0)?,
+            y_min: num(&domain, "y_min", 0.0)?,
+            y_max: num(&domain, "y_max", 40.0)?,
+            z_min: num(&domain, "z_min", -10.0)?,
             ground,
             layers,
-            profile_regions: serde_json::from_value(get("profile_regions")).unwrap_or_default(),
-            boreholes: serde_json::from_value(get("boreholes")).unwrap_or_default(),
+            profile_regions: section(v, "profile_regions")?,
+            boreholes: section(v, "boreholes")?,
             water_table,
-            patch_loads: serde_json::from_value(get("patch_loads")).unwrap_or_default(),
-            point_loads: serde_json::from_value(get("point_loads")).unwrap_or_default(),
-            support_types: serde_json::from_value(get("support_types")).unwrap_or_default(),
-            bolts: serde_json::from_value(get("bolts")).unwrap_or_default(),
-            tension_crack: serde_json::from_value(get("tension_crack")).ok(),
-            seepage_bc: serde_json::from_value(get("seepage_bc")).ok(),
-            analysis: serde_json::from_value(get("analysis")).unwrap_or_default(),
-            surface_config: serde_json::from_value(get("surface_config")).unwrap_or_default(),
-            design: serde_json::from_value(get("design")).unwrap_or_default(),
-            weak_layers: serde_json::from_value(get("weak_layers")).unwrap_or_default(),
+            patch_loads: section(v, "patch_loads")?,
+            point_loads: section(v, "point_loads")?,
+            support_types: section(v, "support_types")?,
+            bolts: section(v, "bolts")?,
+            tension_crack: section(v, "tension_crack")?,
+            seepage_bc: section(v, "seepage_bc")?,
+            analysis: section(v, "analysis")?,
+            surface_config: section(v, "surface_config")?,
+            design: section(v, "design")?,
+            weak_layers: section(v, "weak_layers")?,
             piezo_surfaces: piezo,
-            pore_grid,
-            geotextiles: serde_json::from_value(get("geotextiles")).unwrap_or_default(),
-            pile_rows: serde_json::from_value(get("pile_rows")).unwrap_or_default(),
-            stages: serde_json::from_value(get("stages")).unwrap_or_default(),
+            pore_grid: section(v, "pore_grid")?,
+            geotextiles: section(v, "geotextiles")?,
+            pile_rows: section(v, "pile_rows")?,
+            stages: section(v, "stages")?,
             active_stage: 0,
             stage_fills: Vec::new(),
         };
@@ -892,6 +1011,16 @@ impl Project3D {
 
     pub fn label_for(&self, key: &str) -> &'static str {
         method_label(key)
+    }
+}
+
+/// Deserialize a project section; missing or null means default.
+fn section<T: DeserializeOwned + Default>(v: &Value, key: &str) -> Result<T, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(T::default()),
+        Some(x) => {
+            serde_json::from_value(x.clone()).map_err(|e| format!("Invalid '{key}' section: {e}"))
+        }
     }
 }
 

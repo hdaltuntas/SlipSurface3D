@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use slipsurface3d::analysis::{report_text_3d, run_analysis_3d, AnalysisResults3D
 use slipsurface3d::cross_section::{
     compare_2d_cross_section, export_2d_slp_json, CrossSection2DResult,
 };
-use slipsurface3d::design::{design_presets, DesignFactors};
+use slipsurface3d::design::design_presets;
 use slipsurface3d::exchange::{
     export_dxf_3d, export_esri_ascii_dem, export_obj_mesh, export_stl_mesh, import_horizon_file,
     import_obj_slip_surface, import_stl_slip_surface,
@@ -28,7 +28,7 @@ use slipsurface3d::loads::{
 use slipsurface3d::materials::{model_labels, MaterialSpec3D};
 use slipsurface3d::optimizer::search::EFFORT_PRESETS;
 use slipsurface3d::probabilistic::{
-    run_probabilistic_3d, run_sensitivity_3d, ProbabilisticResult3D, RandomVarSpec3D,
+    default_random_specs_3d, run_probabilistic_3d, run_sensitivity_3d, ProbabilisticResult3D,
     SensitivityCurve3D,
 };
 use slipsurface3d::project_examples::{example_projects, load_example};
@@ -40,12 +40,25 @@ use slipsurface3d::seismic::{
 };
 use slipsurface3d::stages::{run_staged_analysis_3d, StageResult3D};
 
+use crate::history::{History, Snapshot};
 use crate::viewport::{ViewportState, SCALAR_FIELDS};
 
-enum ComputeMsg {
+/// Stores a finished job's outcome in the application.
+type Apply = Box<dyn FnOnce(&mut App) + Send>;
+
+enum JobMsg {
     Progress(usize, usize, f64),
     Best(SlipSurface),
-    Done(Result<AnalysisResults3D, String>),
+    Done(Apply),
+}
+
+/// The one analysis running in the background.
+struct Job {
+    name: &'static str,
+    rx: Receiver<JobMsg>,
+    cancel: Arc<AtomicBool>,
+    /// Honours `cancel` and still delivers a result; otherwise Stop abandons it.
+    stoppable: bool,
 }
 
 struct ParamForm {
@@ -125,13 +138,11 @@ pub struct App {
     status: String,
     viewport: ViewportState,
     selected_method: String,
-    selected_design: String,
-    undo_stack: Vec<serde_json::Value>,
-    redo_stack: Vec<serde_json::Value>,
+    history: History,
+    /// Name field being typed in; applied when it loses focus.
+    name_edit: Option<(egui::Id, String)>,
 
-    computing: bool,
-    rx: Option<Receiver<ComputeMsg>>,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    job: Option<Job>,
     progress: (usize, usize, f64),
     preview_surface: Option<SlipSurface>,
 
@@ -176,20 +187,21 @@ pub struct App {
 
 impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        Self::empty()
+    }
+
+    fn empty() -> Self {
         let project = Project3D::empty();
         Self {
             selected_method: project.surface_config.primary_method.clone(),
-            selected_design: "none".into(),
+            history: History::new(&project),
+            name_edit: None,
             project,
             results: None,
             project_path: None,
             status: "Ready — build or open a 3D slope model.".into(),
             viewport: ViewportState::default(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            computing: false,
-            rx: None,
-            cancel_flag: None,
+            job: None,
             progress: (0, 0, f64::NAN),
             preview_surface: None,
             show_param: false,
@@ -229,38 +241,49 @@ impl App {
         }
     }
 
-    fn push_undo(&mut self) {
-        self.undo_stack.push(self.project.to_json());
-        if self.undo_stack.len() > 40 {
-            self.undo_stack.remove(0);
+    /// Turn whatever changed in the project into an undo step.
+    fn sync_project(&mut self) {
+        if self.history.record(&self.project, &self.project_path) {
+            self.invalidate_results();
         }
-        self.redo_stack.clear();
+    }
+
+    /// Everything computed from the previous model is stale.
+    fn invalidate_results(&mut self) {
+        self.results = None;
+        self.preview_surface = None;
+        self.cross_result = None;
+        self.prob_result = None;
+        self.sensitivity.clear();
+        self.seismic_result = None;
+        self.stage_results.clear();
+        self.viewport.selected_column = None;
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.status = format!("Model changed: the running {} was discarded.", job.name);
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot, status: &str) {
+        (self.project, self.project_path) = snapshot;
+        self.status = status.into();
+        self.invalidate_results();
+        self.viewport.initialized = false;
     }
 
     fn undo(&mut self) {
-        if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.project.to_json());
-            if let Ok(p) = Project3D::from_json(&prev) {
-                self.project = p;
-                self.results = None;
-                self.viewport.initialized = false;
-                self.status = "Undo.".into();
-            }
+        self.sync_project();
+        if let Some(snapshot) = self.history.undo() {
+            self.restore(snapshot, "Undo.");
         }
     }
 
     fn redo(&mut self) {
-        if let Some(nxt) = self.redo_stack.pop() {
-            self.undo_stack.push(self.project.to_json());
-            if let Ok(p) = Project3D::from_json(&nxt) {
-                self.project = p;
-                self.results = None;
-                self.viewport.initialized = false;
-                self.status = "Redo.".into();
-            }
+        self.sync_project();
+        if let Some(snapshot) = self.history.redo() {
+            self.restore(snapshot, "Redo.");
         }
     }
-
     fn open_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Slope Projects", &["json"])
@@ -273,9 +296,7 @@ impl App {
     pub fn open_path(&mut self, path: PathBuf) {
         match Project3D::load(&path) {
             Ok(p) => {
-                self.push_undo();
                 self.project = p;
-                self.results = None;
                 self.project_path = Some(path.clone());
                 self.viewport.initialized = false;
                 self.selected_method = self
@@ -310,10 +331,89 @@ impl App {
         }
     }
 
-    fn start_compute(&mut self) {
-        if self.computing {
+    /// Run `work` on a worker thread, one job at a time.
+    fn spawn_job<F>(&mut self, name: &'static str, stoppable: bool, work: F)
+    where
+        F: FnOnce(&Sender<JobMsg>, &AtomicBool) -> Apply + Send + 'static,
+    {
+        self.sync_project();
+        if self.job.is_some() {
+            self.status = "Another analysis is still running.".into();
             return;
         }
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job {
+            name,
+            rx,
+            cancel: cancel.clone(),
+            stoppable,
+        });
+        self.progress = (0, 0, f64::NAN);
+        self.status = format!("Running {name}…");
+        std::thread::spawn(move || {
+            let apply = work(&tx, &cancel);
+            let _ = tx.send(JobMsg::Done(apply));
+        });
+    }
+
+    fn stop_job(&mut self) {
+        let Some(job) = &self.job else { return };
+        job.cancel.store(true, Ordering::Relaxed);
+        if !job.stoppable {
+            self.status = format!("Cancelled the {}.", job.name);
+            self.job = None;
+        }
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let mut msgs = Vec::new();
+        let mut died = false;
+        if let Some(job) = &self.job {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        died = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for msg in msgs {
+            match msg {
+                JobMsg::Progress(gen, total, best) => {
+                    self.progress = (gen, total, best);
+                    if best < 1e5 {
+                        self.status =
+                            format!("Search generation {gen}/{total} — best FoS = {best:.4}");
+                    }
+                }
+                JobMsg::Best(surf) => self.preview_surface = Some(surf),
+                JobMsg::Done(apply) => {
+                    died = false;
+                    // An edit made while the job ran discards it here.
+                    self.sync_project();
+                    if self.job.take().is_some() {
+                        self.preview_surface = None;
+                        apply(self);
+                    }
+                }
+            }
+        }
+        if died {
+            if let Some(job) = self.job.take() {
+                self.preview_surface = None;
+                self.status = format!("The {} failed unexpectedly.", job.name);
+            }
+        }
+        if self.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn start_compute(&mut self) {
         if !self.project.has_geometry() {
             self.status = "No 3D geometry defined. Create a slope or import a surface.".into();
             return;
@@ -323,72 +423,130 @@ impl App {
             return;
         }
         let project = self.project.clone();
-        let (tx, rx) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel_flag = Some(cancel.clone());
-        self.rx = Some(rx);
-        self.computing = true;
-        self.progress = (0, 0, f64::NAN);
-        self.status = "Computing 3D limit-equilibrium analysis…".into();
-        std::thread::spawn(move || {
-            let tx_progress = tx.clone();
-            let progress = move |g: usize, n: usize, f: f64| {
-                let _ = tx_progress.send(ComputeMsg::Progress(g, n, f));
+        self.spawn_job("3D analysis", true, move |tx, cancel| {
+            let progress = |g: usize, n: usize, f: f64| {
+                let _ = tx.send(JobMsg::Progress(g, n, f));
             };
-            let tx_best = tx.clone();
-            let best = move |s: &SlipSurface, _f: f64| {
-                let _ = tx_best.send(ComputeMsg::Best(s.clone()));
+            let best = |s: &SlipSurface, _f: f64| {
+                let _ = tx.send(JobMsg::Best(s.clone()));
             };
-            let cancel_cb_flag = cancel.clone();
-            let cancel_cb = move || cancel_cb_flag.load(Ordering::Relaxed);
-            let res = run_analysis_3d(&project, Some(&progress), Some(&best), Some(&cancel_cb));
-            let _ = tx.send(ComputeMsg::Done(res));
+            let cancelled = || cancel.load(Ordering::Relaxed);
+            let res = run_analysis_3d(&project, Some(&progress), Some(&best), Some(&cancelled));
+            Box::new(move |app: &mut App| match res {
+                Ok(r) => {
+                    app.status = format!(
+                        "Analysis complete in {:.2} s — {} = {:.4}",
+                        r.elapsed_s,
+                        r.result_label,
+                        r.critical_fos()
+                    );
+                    app.selected_method = r.primary_method.clone();
+                    app.results = Some(r);
+                }
+                Err(e) => app.status = format!("Analysis failed: {e}"),
+            })
         });
     }
 
-    fn poll_compute(&mut self, ctx: &egui::Context) {
-        let mut msgs = Vec::new();
-        if let Some(rx) = &self.rx {
-            while let Ok(m) = rx.try_recv() {
-                msgs.push(m);
-            }
-        }
-        for msg in msgs {
-            match msg {
-                ComputeMsg::Progress(gen, total, best) => {
-                    self.progress = (gen, total, best);
-                    if best < 1e5 {
-                        self.status =
-                            format!("Search generation {gen}/{total} — best FoS = {best:.4}");
-                    }
+    fn start_staged(&mut self) {
+        let project = self.project.clone();
+        self.spawn_job("staged analysis", true, move |_, cancel| {
+            let cancelled = || cancel.load(Ordering::Relaxed);
+            let res = run_staged_analysis_3d(&project, None, Some(&cancelled));
+            Box::new(move |app: &mut App| match res {
+                Ok(results) => {
+                    app.stage_results = results;
+                    app.status = "Staged analysis complete.".into();
                 }
-                ComputeMsg::Best(surf) => self.preview_surface = Some(surf),
-                ComputeMsg::Done(res) => {
-                    self.computing = false;
-                    self.rx = None;
-                    self.cancel_flag = None;
-                    self.preview_surface = None;
-                    match res {
-                        Ok(r) => {
-                            self.status = format!(
-                                "Analysis complete in {:.2} s — {} = {:.4}",
-                                r.elapsed_s,
-                                r.result_label,
-                                r.critical_fos()
-                            );
-                            self.selected_method = r.primary_method.clone();
-                            self.results = Some(r);
-                        }
-                        Err(e) => self.status = format!("Analysis failed: {e}"),
-                    }
-                }
-            }
-        }
-        if self.computing {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
+                Err(e) => app.status = format!("Staged analysis failed: {e}"),
+            })
+        });
     }
 
+    fn start_cross_section(&mut self) {
+        let project = self.project.clone();
+        let results = self.results.clone();
+        self.spawn_job("cross-section", false, move |_, _| {
+            let res = compare_2d_cross_section(&project, results.as_ref(), None, 50, 121);
+            Box::new(move |app: &mut App| match res {
+                Ok(r) => {
+                    app.status = format!("2D section at y = {:.2} m computed.", r.y0);
+                    app.cross_result = Some(r);
+                }
+                Err(e) => app.status = format!("Cross-section failed: {e}"),
+            })
+        });
+    }
+
+    fn start_probabilistic(&mut self) {
+        let project = self.project.clone();
+        let surface = self.results.as_ref().map(|r| r.critical_surface.clone());
+        let specs = default_random_specs_3d(&project);
+        let (n, sampling, fixed, seed) = (
+            self.prob.n_samples,
+            self.prob.sampling.clone(),
+            self.prob.fixed_surface,
+            self.prob.seed,
+        );
+        self.spawn_job("probabilistic analysis", false, move |_, _| {
+            let res = run_probabilistic_3d(
+                &project,
+                &specs,
+                n,
+                &sampling,
+                fixed,
+                surface.as_ref(),
+                None,
+                seed,
+            );
+            Box::new(move |app: &mut App| match res {
+                Ok(r) => {
+                    app.status = format!("Reliability: Pf = {:.4}, β = {:.3}", r.pf, r.beta_normal);
+                    app.prob_result = Some(r);
+                }
+                Err(e) => app.status = format!("Probabilistic analysis failed: {e}"),
+            })
+        });
+    }
+
+    fn start_sensitivity(&mut self) {
+        let project = self.project.clone();
+        let surface = self.results.as_ref().map(|r| r.critical_surface.clone());
+        let n_points = self.prob.n_points;
+        self.spawn_job("sensitivity analysis", false, move |_, _| {
+            let res = run_sensitivity_3d(&project, None, n_points, surface.as_ref(), None);
+            Box::new(move |app: &mut App| match res {
+                Ok(curves) => {
+                    app.status = "Sensitivity analysis complete.".into();
+                    app.sensitivity = curves;
+                }
+                Err(e) => app.status = format!("Sensitivity failed: {e}"),
+            })
+        });
+    }
+
+    fn start_seismic(&mut self) {
+        let project = self.project.clone();
+        let surface = self.results.as_ref().map(|r| r.critical_surface.clone());
+        let method = self.seismic.method.clone();
+        let (kh_max, pga_g, mw) = (self.seismic.kh_max, self.seismic.pga_g, self.seismic.mw);
+        self.spawn_job("seismic analysis", false, move |_, _| {
+            let res =
+                find_yield_acceleration_3d(&project, surface.as_ref(), Some(&method), kh_max, 1e-4);
+            Box::new(move |app: &mut App| match res {
+                Ok(ky) => {
+                    let newmark = if ky.converged && ky.ky_g > 0.0 {
+                        estimate_newmark_displacement_3d(ky.ky_g, pga_g, mw, None, None).ok()
+                    } else {
+                        None
+                    };
+                    app.status = format!("ky = {:.4} g", ky.ky_g);
+                    app.seismic_result = Some((ky, newmark));
+                }
+                Err(e) => app.status = format!("Seismic analysis failed: {e}"),
+            })
+        });
+    }
     fn apply_parametric(&mut self) {
         let model = simple_3d_slope(
             self.param.height,
@@ -426,7 +584,7 @@ impl App {
         } else {
             "none".into()
         };
-        self.push_undo();
+        self.project_path = None;
         self.project = Project3D {
             summary: slipsurface3d::project_model::ProjectSummary3D {
                 title: "Parametric 3D Slope".into(),
@@ -451,7 +609,6 @@ impl App {
             },
             ..Default::default()
         };
-        self.results = None;
         self.viewport.initialized = false;
         self.show_param = false;
         self.status = "Created parametric 3D slope.".into();
@@ -460,9 +617,7 @@ impl App {
     fn load_example(&mut self, key: &str) {
         match load_example(key) {
             Ok(p) => {
-                self.push_undo();
                 self.project = p;
-                self.results = None;
                 self.project_path = None;
                 self.viewport.initialized = false;
                 self.selected_method = self
@@ -672,7 +827,6 @@ impl App {
         match import_horizon_file(&path, None) {
             Ok(h) => {
                 let (x0, x1, y0, y1, zmin) = horizon_bounds(&h);
-                self.push_undo();
                 self.project.x_min = x0;
                 self.project.x_max = x1;
                 self.project.y_min = y0;
@@ -681,7 +835,6 @@ impl App {
                 self.project.ground = Some(h.clone());
                 self.project.layers = vec![(self.project.materials[0].name.clone(), h)];
                 self.project.profile_regions.clear();
-                self.results = None;
                 self.viewport.initialized = false;
                 self.status = format!("Imported terrain from {}", path.display());
             }
@@ -708,26 +861,12 @@ impl App {
         };
         match res {
             Ok(s) => {
-                self.push_undo();
                 self.project.surface_config.mode = "user".into();
                 self.project.surface_config.user_surface = Some(s);
-                self.results = None;
                 self.status = format!("Imported user slip surface from {}", path.display());
             }
             Err(e) => self.status = format!("Slip import failed: {e}"),
         }
-    }
-
-    fn apply_design(&mut self) {
-        if self.selected_design == "none" {
-            self.project.design = DesignFactors::default();
-        } else if let Some(d) = design_presets()
-            .into_iter()
-            .find(|d| d.key == self.selected_design)
-        {
-            self.project.design = d;
-        }
-        self.results = None;
     }
 
     fn draw_menu(&mut self, ctx: &egui::Context) {
@@ -735,9 +874,7 @@ impl App {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New Empty Project").clicked() {
-                        self.push_undo();
                         self.project = Project3D::empty();
-                        self.results = None;
                         self.project_path = None;
                         self.viewport.initialized = false;
                         ui.close_menu();
@@ -759,9 +896,8 @@ impl App {
                                 &path, 0.0, 30.0, false,
                             ) {
                                 Ok(p) => {
-                                    self.push_undo();
                                     self.project = p;
-                                    self.results = None;
+                                    self.project_path = None;
                                     self.viewport.initialized = false;
                                     self.status = "Imported and extruded 2D project.".into();
                                 }
@@ -869,10 +1005,8 @@ impl App {
                         self.start_compute();
                         ui.close_menu();
                     }
-                    if ui.button("Stop Search").clicked() {
-                        if let Some(c) = &self.cancel_flag {
-                            c.store(true, Ordering::Relaxed);
-                        }
+                    if ui.button("Stop Analysis").clicked() {
+                        self.stop_job();
                         ui.close_menu();
                     }
                     ui.separator();
@@ -945,46 +1079,40 @@ impl App {
                     self.show_analysis = true;
                 }
                 ui.separator();
+                let busy = self.job.is_some();
                 if ui
                     .add_enabled(
-                        !self.computing,
+                        !busy,
                         egui::Button::new(RichText::new("Compute 3D (F9)").strong()),
                     )
                     .clicked()
                 {
                     self.start_compute();
                 }
-                if ui
-                    .add_enabled(self.computing, egui::Button::new("Stop"))
-                    .clicked()
-                {
-                    if let Some(c) = &self.cancel_flag {
-                        c.store(true, Ordering::Relaxed);
-                    }
+                if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
+                    self.stop_job();
                 }
                 ui.separator();
                 ui.label("Design:");
+                let current = self.project.design.key.clone();
                 egui::ComboBox::from_id_salt("design_combo")
-                    .selected_text(if self.selected_design == "none" {
+                    .selected_text(if current == "none" {
                         "None (FoS)".to_string()
                     } else {
-                        self.selected_design.clone()
+                        current.clone()
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.selected_design, "none".into(), "None (FoS)");
                         for d in design_presets() {
-                            if d.key != "none" {
-                                ui.selectable_value(
-                                    &mut self.selected_design,
-                                    d.key.clone(),
-                                    d.label.clone(),
-                                );
+                            let label = if d.key == "none" {
+                                "None (FoS)".to_string()
+                            } else {
+                                d.label.clone()
+                            };
+                            if ui.selectable_label(current == d.key, label).clicked() {
+                                self.project.design = d;
                             }
                         }
                     });
-                if ui.button("Apply").clicked() {
-                    self.apply_design();
-                }
                 ui.separator();
                 if ui.button("PDF Report").clicked() {
                     self.export_pdf();
@@ -1209,7 +1337,7 @@ impl App {
                 } else {
                     ui.label("Model ready — press Compute 3D (F9).");
                 }
-                if self.computing {
+                if self.job.as_ref().is_some_and(|j| j.name == "3D analysis") {
                     ui.separator();
                     let frac = if self.progress.1 > 0 {
                         self.progress.0 as f32 / self.progress.1 as f32
@@ -1233,6 +1361,9 @@ impl App {
     fn draw_status(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if self.job.is_some() {
+                    ui.spinner();
+                }
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(p) = &self.project_path {
@@ -1270,25 +1401,49 @@ impl App {
             .show(ctx, |ui| {
                 egui::Grid::new("param_grid").show(ui, |ui| {
                     ui.label("Height H [m]");
-                    ui.add(egui::DragValue::new(&mut self.param.height).speed(0.1));
+                    ui.add(
+                        egui::DragValue::new(&mut self.param.height)
+                            .speed(0.1)
+                            .range(0.1..=1000.0),
+                    );
                     ui.end_row();
                     ui.label("Slope ratio H:V");
-                    ui.add(egui::DragValue::new(&mut self.param.ratio).speed(0.05));
+                    ui.add(
+                        egui::DragValue::new(&mut self.param.ratio)
+                            .speed(0.05)
+                            .range(0.05..=20.0),
+                    );
                     ui.end_row();
                     ui.label("Toe X [m]");
                     ui.add(egui::DragValue::new(&mut self.param.toe_x).speed(0.1));
                     ui.end_row();
                     ui.label("Left bench [m]");
-                    ui.add(egui::DragValue::new(&mut self.param.left_bench).speed(0.1));
+                    ui.add(
+                        egui::DragValue::new(&mut self.param.left_bench)
+                            .speed(0.1)
+                            .range(0.0..=1.0e4),
+                    );
                     ui.end_row();
                     ui.label("Right bench [m]");
-                    ui.add(egui::DragValue::new(&mut self.param.right_bench).speed(0.1));
+                    ui.add(
+                        egui::DragValue::new(&mut self.param.right_bench)
+                            .speed(0.1)
+                            .range(0.0..=1.0e4),
+                    );
                     ui.end_row();
                     ui.label("Depth below toe [m]");
-                    ui.add(egui::DragValue::new(&mut self.param.depth).speed(0.1));
+                    ui.add(
+                        egui::DragValue::new(&mut self.param.depth)
+                            .speed(0.1)
+                            .range(0.0..=1000.0),
+                    );
                     ui.end_row();
                     ui.label("Width Y [m]");
-                    ui.add(egui::DragValue::new(&mut self.param.width_y).speed(0.1));
+                    ui.add(
+                        egui::DragValue::new(&mut self.param.width_y)
+                            .speed(0.1)
+                            .range(0.1..=1.0e4),
+                    );
                     ui.end_row();
                     ui.label("Cohesion c' [kPa]");
                     ui.add(egui::DragValue::new(&mut self.param.c).speed(0.1));
@@ -1324,13 +1479,19 @@ impl App {
                     .map(|(n, _)| n.clone())
                     .collect();
                 let mut remove = None;
+                let mut rename = None;
                 for (i, m) in self.project.materials.iter_mut().enumerate() {
                     egui::CollapsingHeader::new(format!("{} ({})", m.name, m.model))
+                        .id_salt(("material", i))
                         .default_open(i == 0)
                         .show(ui, |ui| {
                             egui::Grid::new(format!("mat_grid_{i}")).show(ui, |ui| {
                                 ui.label("Name");
-                                ui.text_edit_singleline(&mut m.name);
+                                let key = ("material_name", i);
+                                if let Some(new) = name_field(ui, key, &m.name, &mut self.name_edit)
+                                {
+                                    rename = Some((i, new));
+                                }
                                 ui.end_row();
                                 ui.label("Model");
                                 egui::ComboBox::from_id_salt(format!("model_combo_{i}"))
@@ -1581,18 +1742,22 @@ impl App {
                             }
                         });
                 }
+                if let Some((i, new)) = rename {
+                    if let Err(e) = self.project.rename_material(i, &new) {
+                        self.status = e;
+                    }
+                }
                 if let Some(i) = remove {
-                    if self.project.materials.len() > 1 {
-                        self.project.materials.remove(i);
-                        self.results = None;
+                    if let Some(to) = self.project.remove_material(i) {
+                        self.status = format!("References to the removed material now use {to}.");
                     }
                 }
                 ui.separator();
                 if ui.button("Add material").clicked() {
+                    let names = self.project.material_names();
                     let mut m = MaterialSpec3D::default();
-                    m.name = format!("Soil {}", self.project.materials.len() + 1);
+                    m.name = unused_name("Soil", &names);
                     self.project.materials.push(m);
-                    self.results = None;
                 }
                 if ui.button("Close").clicked() {
                     self.show_materials = false;
@@ -1617,7 +1782,6 @@ impl App {
                             } else {
                                 self.project.analysis.methods.retain(|m| m != key);
                             }
-                            self.results = None;
                         }
                     }
                 });
@@ -1853,43 +2017,45 @@ impl App {
                 ui.heading("Patch loads");
                 let mut remove = None;
                 for (i, p) in self.project.patch_loads.iter_mut().enumerate() {
-                    egui::CollapsingHeader::new(format!("{}", p.name)).show(ui, |ui| {
-                        egui::Grid::new(format!("patch_{i}")).show(ui, |ui| {
-                            ui.label("x1");
-                            ui.add(egui::DragValue::new(&mut p.x1));
-                            ui.end_row();
-                            ui.label("x2");
-                            ui.add(egui::DragValue::new(&mut p.x2));
-                            ui.end_row();
-                            ui.label("y1");
-                            ui.add(egui::DragValue::new(&mut p.y1));
-                            ui.end_row();
-                            ui.label("y2");
-                            ui.add(egui::DragValue::new(&mut p.y2));
-                            ui.end_row();
-                            ui.label("q1 [kPa]");
-                            ui.add(egui::DragValue::new(&mut p.q1));
-                            ui.end_row();
-                            let mut q2 = p.q2.unwrap_or(p.q1);
-                            ui.label("q2 [kPa]");
-                            if ui.add(egui::DragValue::new(&mut q2)).changed() {
-                                p.q2 = Some(q2);
+                    egui::CollapsingHeader::new(&p.name)
+                        .id_salt(("patch", i))
+                        .show(ui, |ui| {
+                            egui::Grid::new(format!("patch_{i}")).show(ui, |ui| {
+                                ui.label("x1");
+                                ui.add(egui::DragValue::new(&mut p.x1));
+                                ui.end_row();
+                                ui.label("x2");
+                                ui.add(egui::DragValue::new(&mut p.x2));
+                                ui.end_row();
+                                ui.label("y1");
+                                ui.add(egui::DragValue::new(&mut p.y1));
+                                ui.end_row();
+                                ui.label("y2");
+                                ui.add(egui::DragValue::new(&mut p.y2));
+                                ui.end_row();
+                                ui.label("q1 [kPa]");
+                                ui.add(egui::DragValue::new(&mut p.q1));
+                                ui.end_row();
+                                let mut q2 = p.q2.unwrap_or(p.q1);
+                                ui.label("q2 [kPa]");
+                                if ui.add(egui::DragValue::new(&mut q2)).changed() {
+                                    p.q2 = Some(q2);
+                                }
+                                ui.end_row();
+                                ui.label("azimuth");
+                                ui.add(egui::DragValue::new(&mut p.azimuth_deg));
+                                ui.end_row();
+                                ui.label("plunge");
+                                ui.add(egui::DragValue::new(&mut p.plunge_deg));
+                                ui.end_row();
+                                ui.label("from stage");
+                                ui.add(egui::DragValue::new(&mut p.from_stage));
+                                ui.end_row();
+                            });
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
                             }
-                            ui.end_row();
-                            ui.label("azimuth");
-                            ui.add(egui::DragValue::new(&mut p.azimuth_deg));
-                            ui.end_row();
-                            ui.label("plunge");
-                            ui.add(egui::DragValue::new(&mut p.plunge_deg));
-                            ui.end_row();
-                            ui.label("from stage");
-                            ui.add(egui::DragValue::new(&mut p.from_stage));
-                            ui.end_row();
                         });
-                        if ui.button("Remove").clicked() {
-                            remove = Some(i);
-                        }
-                    });
                 }
                 if let Some(i) = remove {
                     self.project.patch_loads.remove(i);
@@ -1927,63 +2093,72 @@ impl App {
                 ui.separator();
                 ui.heading("Support types");
                 let mut remove_st = None;
+                let mut rename_st = None;
                 for (i, st) in self.project.support_types.iter_mut().enumerate() {
-                    egui::CollapsingHeader::new(format!("{} ({})", st.name, st.kind)).show(
-                        ui,
-                        |ui| {
-                            egui::Grid::new(format!("support_{i}")).show(ui, |ui| {
-                                ui.label("Name");
-                                ui.text_edit_singleline(&mut st.name);
-                                ui.end_row();
-                                ui.label("Kind");
-                                egui::ComboBox::from_id_salt(format!("kind_{i}"))
-                                    .selected_text(&st.kind)
-                                    .show_ui(ui, |ui| {
-                                        for v in [
-                                            "end_anchored",
-                                            "grouted_tieback",
-                                            "soil_nail",
-                                            "micropile",
-                                            "geotextile",
-                                        ] {
-                                            ui.selectable_value(&mut st.kind, v.to_string(), v);
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label("Tensile [kN]");
-                                ui.add(egui::DragValue::new(&mut st.tensile_kn));
-                                ui.end_row();
-                                ui.label("Plate [kN]");
-                                ui.add(egui::DragValue::new(&mut st.plate_kn));
-                                ui.end_row();
-                                ui.label("Bond [kN/m]");
-                                ui.add(egui::DragValue::new(&mut st.bond_strength_kn_m));
-                                ui.end_row();
-                                ui.label("Bond length [m]");
-                                ui.add(egui::DragValue::new(&mut st.bond_length_m));
-                                ui.end_row();
-                                ui.label("Pile shear [kN]");
-                                ui.add(egui::DragValue::new(&mut st.pile_shear_kn));
-                                ui.end_row();
-                                ui.label("Application");
-                                egui::ComboBox::from_id_salt(format!("app_{i}"))
-                                    .selected_text(&st.application)
-                                    .show_ui(ui, |ui| {
-                                        for v in ["active", "passive"] {
-                                            ui.selectable_value(
-                                                &mut st.application,
-                                                v.to_string(),
-                                                v,
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                            });
-                            if ui.button("Remove").clicked() {
-                                remove_st = Some(i);
+                    let header = egui::CollapsingHeader::new(format!("{} ({})", st.name, st.kind))
+                        .id_salt(("support", i));
+                    header.show(ui, |ui| {
+                        egui::Grid::new(format!("support_{i}")).show(ui, |ui| {
+                            ui.label("Name");
+                            let key = ("support_name", i);
+                            if let Some(new) = name_field(ui, key, &st.name, &mut self.name_edit) {
+                                rename_st = Some((i, new));
                             }
-                        },
-                    );
+                            ui.end_row();
+                            ui.label("Kind");
+                            egui::ComboBox::from_id_salt(format!("kind_{i}"))
+                                .selected_text(&st.kind)
+                                .show_ui(ui, |ui| {
+                                    for v in [
+                                        "end_anchored",
+                                        "grouted_tieback",
+                                        "soil_nail",
+                                        "micropile",
+                                        "geotextile",
+                                    ] {
+                                        ui.selectable_value(&mut st.kind, v.to_string(), v);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Tensile [kN]");
+                            ui.add(egui::DragValue::new(&mut st.tensile_kn));
+                            ui.end_row();
+                            ui.label("Plate [kN]");
+                            ui.add(egui::DragValue::new(&mut st.plate_kn));
+                            ui.end_row();
+                            ui.label("Bond [kN/m]");
+                            ui.add(egui::DragValue::new(&mut st.bond_strength_kn_m));
+                            ui.end_row();
+                            ui.label("Bond length [m]");
+                            ui.add(egui::DragValue::new(&mut st.bond_length_m));
+                            ui.end_row();
+                            ui.label("Pile shear [kN]");
+                            ui.add(egui::DragValue::new(&mut st.pile_shear_kn));
+                            ui.end_row();
+                            ui.label("Application");
+                            egui::ComboBox::from_id_salt(format!("app_{i}"))
+                                .selected_text(&st.application)
+                                .show_ui(ui, |ui| {
+                                    for v in ["active", "passive"] {
+                                        ui.selectable_value(&mut st.application, v.to_string(), v);
+                                    }
+                                });
+                            ui.end_row();
+                        });
+                        if ui.button("Remove").clicked() {
+                            remove_st = Some(i);
+                        }
+                    });
+                }
+                if let Some((i, new)) = rename_st {
+                    let old = self.project.support_types[i].name.clone();
+                    match self.project.rename_support_type(i, &new) {
+                        Ok(()) if self.bolt_pattern.support_type_name == old => {
+                            self.bolt_pattern.support_type_name = new;
+                        }
+                        Ok(()) => {}
+                        Err(e) => self.status = e,
+                    }
                 }
                 if let Some(i) = remove_st {
                     let name = self.project.support_types[i].name.clone();
@@ -1992,7 +2167,13 @@ impl App {
                 }
                 if ui.button("Add support type").clicked() {
                     let mut st = SupportType3D::default();
-                    st.name = format!("Support {}", self.project.support_types.len() + 1);
+                    let names: Vec<String> = self
+                        .project
+                        .support_types
+                        .iter()
+                        .map(|s| s.name.clone())
+                        .collect();
+                    st.name = unused_name("Support", &names);
                     self.project.support_types.push(st);
                 }
                 ui.separator();
@@ -2010,6 +2191,7 @@ impl App {
                             .clone()
                             .unwrap_or_else(|| format!("Bolt #{}", i + 1)),
                     )
+                    .id_salt(("bolt", i))
                     .show(ui, |ui| {
                         egui::Grid::new(format!("bolt_{i}")).show(ui, |ui| {
                             ui.label("Label");
@@ -2094,13 +2276,20 @@ impl App {
                         ui.end_row();
                         ui.label("Spacing x / y");
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut self.bolt_pattern.spacing_x));
-                            ui.add(egui::DragValue::new(&mut self.bolt_pattern.spacing_y));
+                            for spacing in [
+                                &mut self.bolt_pattern.spacing_x,
+                                &mut self.bolt_pattern.spacing_y,
+                            ] {
+                                ui.add(egui::DragValue::new(spacing).range(0.1..=1.0e4));
+                            }
                         });
                         ui.end_row();
                         ui.label("Length / plunge / trend");
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut self.bolt_pattern.length_m));
+                            ui.add(
+                                egui::DragValue::new(&mut self.bolt_pattern.length_m)
+                                    .range(0.1..=1000.0),
+                            );
                             ui.add(egui::DragValue::new(&mut self.bolt_pattern.plunge_deg));
                             ui.add(egui::DragValue::new(
                                 &mut self.bolt_pattern.trend_azimuth_deg,
@@ -2129,16 +2318,20 @@ impl App {
                     });
                     if ui.button("Generate bolt pattern").clicked() {
                         let st_name = self.bolt_pattern.support_type_name.clone();
-                        if !self.project.support_types.iter().any(|s| s.name == st_name) {
+                        let ground = self.project.ground.clone();
+                        let gz =
+                            |x: f64, y: f64| ground.as_ref().map(|g| g.z_at(x, y)).unwrap_or(0.0);
+                        let generated = generate_bolt_pattern_3d(&gz, &self.bolt_pattern)
+                            .unwrap_or_else(|e| {
+                                self.status = e;
+                                Vec::new()
+                            });
+                        let n = generated.len();
+                        if n > 0 && !self.project.support_types.iter().any(|s| s.name == st_name) {
                             let mut st = SupportType3D::default();
                             st.name = st_name.clone();
                             self.project.support_types.push(st);
                         }
-                        let ground = self.project.ground.clone();
-                        let gz =
-                            |x: f64, y: f64| ground.as_ref().map(|g| g.z_at(x, y)).unwrap_or(0.0);
-                        let generated = generate_bolt_pattern_3d(&gz, &self.bolt_pattern);
-                        let n = generated.len();
                         for b in generated {
                             self.project
                                 .bolts
@@ -2150,69 +2343,80 @@ impl App {
                                     from_stage: 0,
                                 });
                         }
-                        self.status = format!("Generated {n} pattern bolts.");
+                        if n > 0 {
+                            self.status = format!("Generated {n} pattern bolts.");
+                        }
                     }
                 });
                 ui.separator();
                 ui.heading("Geotextile / geogrid sheets");
                 let mut remove_geo = None;
                 for (i, g) in self.project.geotextiles.iter_mut().enumerate() {
-                    egui::CollapsingHeader::new(&g.name).show(ui, |ui| {
-                        egui::Grid::new(format!("geo_{i}")).show(ui, |ui| {
-                            ui.label("Name");
-                            ui.text_edit_singleline(&mut g.name);
-                            ui.end_row();
-                            ui.label("x1 / x2");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut g.x1));
-                                ui.add(egui::DragValue::new(&mut g.x2));
-                            });
-                            ui.end_row();
-                            ui.label("y1 / y2");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut g.y1));
-                                ui.add(egui::DragValue::new(&mut g.y2));
-                            });
-                            ui.end_row();
-                            ui.label("z centre / dip / dip dir");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut g.z));
-                                ui.add(egui::DragValue::new(&mut g.dip_deg));
-                                ui.add(egui::DragValue::new(&mut g.dip_dir_deg));
-                            });
-                            ui.end_row();
-                            ui.label("Tensile [kN/m] / pullout [kPa]");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut g.tensile_kn_m));
-                                ui.add(egui::DragValue::new(&mut g.pullout_kpa));
-                            });
-                            ui.end_row();
-                            ui.label("Anchorage [kN/m]");
-                            ui.add(egui::DragValue::new(&mut g.anchorage_kn_m));
-                            ui.end_row();
-                            ui.label("Tension azimuth / strip spacing");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut g.azimuth_deg));
-                                ui.add(egui::DragValue::new(&mut g.strip_spacing));
-                            });
-                            ui.end_row();
-                            ui.label("Application");
-                            egui::ComboBox::from_id_salt(format!("geo_app_{i}"))
-                                .selected_text(&g.application)
-                                .show_ui(ui, |ui| {
-                                    for v in ["active", "passive"] {
-                                        ui.selectable_value(&mut g.application, v.to_string(), v);
-                                    }
+                    egui::CollapsingHeader::new(&g.name)
+                        .id_salt(("sheet", i))
+                        .show(ui, |ui| {
+                            egui::Grid::new(format!("geo_{i}")).show(ui, |ui| {
+                                ui.label("Name");
+                                ui.text_edit_singleline(&mut g.name);
+                                ui.end_row();
+                                ui.label("x1 / x2");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut g.x1));
+                                    ui.add(egui::DragValue::new(&mut g.x2));
                                 });
-                            ui.end_row();
-                            ui.label("from stage");
-                            ui.add(egui::DragValue::new(&mut g.from_stage));
-                            ui.end_row();
+                                ui.end_row();
+                                ui.label("y1 / y2");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut g.y1));
+                                    ui.add(egui::DragValue::new(&mut g.y2));
+                                });
+                                ui.end_row();
+                                ui.label("z centre / dip / dip dir");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut g.z));
+                                    ui.add(egui::DragValue::new(&mut g.dip_deg));
+                                    ui.add(egui::DragValue::new(&mut g.dip_dir_deg));
+                                });
+                                ui.end_row();
+                                ui.label("Tensile [kN/m] / pullout [kPa]");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut g.tensile_kn_m));
+                                    ui.add(egui::DragValue::new(&mut g.pullout_kpa));
+                                });
+                                ui.end_row();
+                                ui.label("Anchorage [kN/m]");
+                                ui.add(egui::DragValue::new(&mut g.anchorage_kn_m));
+                                ui.end_row();
+                                ui.label("Tension azimuth / strip spacing");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut g.azimuth_deg));
+                                    ui.add(
+                                        egui::DragValue::new(&mut g.strip_spacing)
+                                            .range(0.05..=1.0e4),
+                                    );
+                                });
+                                ui.end_row();
+                                ui.label("Application");
+                                egui::ComboBox::from_id_salt(format!("geo_app_{i}"))
+                                    .selected_text(&g.application)
+                                    .show_ui(ui, |ui| {
+                                        for v in ["active", "passive"] {
+                                            ui.selectable_value(
+                                                &mut g.application,
+                                                v.to_string(),
+                                                v,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label("from stage");
+                                ui.add(egui::DragValue::new(&mut g.from_stage));
+                                ui.end_row();
+                            });
+                            if ui.button("Remove sheet").clicked() {
+                                remove_geo = Some(i);
+                            }
                         });
-                        if ui.button("Remove sheet").clicked() {
-                            remove_geo = Some(i);
-                        }
-                    });
                 }
                 if let Some(i) = remove_geo {
                     self.project.geotextiles.remove(i);
@@ -2226,49 +2430,55 @@ impl App {
                 ui.heading("Pile rows");
                 let mut remove_pile = None;
                 for (i, p) in self.project.pile_rows.iter_mut().enumerate() {
-                    egui::CollapsingHeader::new(&p.name).show(ui, |ui| {
-                        egui::Grid::new(format!("pile_{i}")).show(ui, |ui| {
-                            ui.label("Name");
-                            ui.text_edit_singleline(&mut p.name);
-                            ui.end_row();
-                            ui.label("Start x / y");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut p.x1));
-                                ui.add(egui::DragValue::new(&mut p.y1));
-                            });
-                            ui.end_row();
-                            ui.label("End x / y");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut p.x2));
-                                ui.add(egui::DragValue::new(&mut p.y2));
-                            });
-                            ui.end_row();
-                            ui.label("Spacing / length");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut p.spacing));
-                                ui.add(egui::DragValue::new(&mut p.length_m));
-                            });
-                            ui.end_row();
-                            ui.label("Shear capacity [kN]");
-                            ui.add(egui::DragValue::new(&mut p.shear_kn));
-                            ui.end_row();
-                            ui.label("Application");
-                            egui::ComboBox::from_id_salt(format!("pile_app_{i}"))
-                                .selected_text(&p.application)
-                                .show_ui(ui, |ui| {
-                                    for v in ["active", "passive"] {
-                                        ui.selectable_value(&mut p.application, v.to_string(), v);
-                                    }
+                    egui::CollapsingHeader::new(&p.name)
+                        .id_salt(("pile_row", i))
+                        .show(ui, |ui| {
+                            egui::Grid::new(format!("pile_{i}")).show(ui, |ui| {
+                                ui.label("Name");
+                                ui.text_edit_singleline(&mut p.name);
+                                ui.end_row();
+                                ui.label("Start x / y");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut p.x1));
+                                    ui.add(egui::DragValue::new(&mut p.y1));
                                 });
-                            ui.end_row();
-                            ui.label("from stage");
-                            ui.add(egui::DragValue::new(&mut p.from_stage));
-                            ui.end_row();
+                                ui.end_row();
+                                ui.label("End x / y");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut p.x2));
+                                    ui.add(egui::DragValue::new(&mut p.y2));
+                                });
+                                ui.end_row();
+                                ui.label("Spacing / length");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut p.spacing).range(0.1..=1.0e4));
+                                    ui.add(egui::DragValue::new(&mut p.length_m));
+                                });
+                                ui.end_row();
+                                ui.label("Shear capacity [kN]");
+                                ui.add(egui::DragValue::new(&mut p.shear_kn));
+                                ui.end_row();
+                                ui.label("Application");
+                                egui::ComboBox::from_id_salt(format!("pile_app_{i}"))
+                                    .selected_text(&p.application)
+                                    .show_ui(ui, |ui| {
+                                        for v in ["active", "passive"] {
+                                            ui.selectable_value(
+                                                &mut p.application,
+                                                v.to_string(),
+                                                v,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label("from stage");
+                                ui.add(egui::DragValue::new(&mut p.from_stage));
+                                ui.end_row();
+                            });
+                            if ui.button("Remove pile row").clicked() {
+                                remove_pile = Some(i);
+                            }
                         });
-                        if ui.button("Remove pile row").clicked() {
-                            remove_pile = Some(i);
-                        }
-                    });
                 }
                 if let Some(i) = remove_pile {
                     self.project.pile_rows.remove(i);
@@ -2336,7 +2546,7 @@ impl App {
                     self.project.weak_layers.remove(i);
                 }
                 ui.separator();
-                if self.weak_material.is_empty() {
+                if !self.project.material_names().contains(&self.weak_material) {
                     self.weak_material = self
                         .project
                         .materials
@@ -2389,7 +2599,6 @@ impl App {
                         horizon: h,
                         thickness: self.weak_thickness,
                     });
-                    self.results = None;
                     self.weak_name = format!("Weak Layer {}", self.project.weak_layers.len() + 1);
                 }
                 ui.separator();
@@ -2405,7 +2614,6 @@ impl App {
                 }
                 if let Some(i) = remove_piezo {
                     self.project.piezo_surfaces.remove(i);
-                    self.results = None;
                 }
                 egui::Grid::new("piezo_form").show(ui, |ui| {
                     ui.label("Name");
@@ -2442,7 +2650,6 @@ impl App {
                             .push((self.piezo_name.clone(), h));
                         self.piezo_name =
                             format!("Piezometric {}", self.project.piezo_surfaces.len() + 1);
-                        self.results = None;
                     }
                 }
                 ui.separator();
@@ -2481,49 +2688,48 @@ impl App {
             .show(ctx, |ui| {
                 let mut remove = None;
                 for (i, st) in self.project.stages.iter_mut().enumerate() {
-                    egui::CollapsingHeader::new(format!("{} ({})", st.name, st.kind)).show(
-                        ui,
-                        |ui| {
-                            egui::Grid::new(format!("stage_{i}")).show(ui, |ui| {
-                                ui.label("Name");
-                                ui.text_edit_singleline(&mut st.name);
-                                ui.end_row();
-                                ui.label("Kind");
-                                egui::ComboBox::from_id_salt(format!("stage_kind_{i}"))
-                                    .selected_text(&st.kind)
-                                    .show_ui(ui, |ui| {
-                                        for v in ["excavation", "fill"] {
-                                            ui.selectable_value(&mut st.kind, v.to_string(), v);
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label("x1");
-                                ui.add(egui::DragValue::new(&mut st.x1));
-                                ui.end_row();
-                                ui.label("x2");
-                                ui.add(egui::DragValue::new(&mut st.x2));
-                                ui.end_row();
-                                ui.label("y1");
-                                ui.add(egui::DragValue::new(&mut st.y1));
-                                ui.end_row();
-                                ui.label("y2");
-                                ui.add(egui::DragValue::new(&mut st.y2));
-                                ui.end_row();
-                                ui.label("Level [m]");
-                                ui.add(egui::DragValue::new(&mut st.level));
-                                ui.end_row();
-                                ui.label("Batter H:V");
-                                ui.add(egui::DragValue::new(&mut st.batter));
-                                ui.end_row();
-                                ui.label("Fill material");
-                                ui.text_edit_singleline(&mut st.fill_material);
-                                ui.end_row();
-                            });
-                            if ui.button("Remove").clicked() {
-                                remove = Some(i);
-                            }
-                        },
-                    );
+                    let header = egui::CollapsingHeader::new(format!("{} ({})", st.name, st.kind))
+                        .id_salt(("stage", i));
+                    header.show(ui, |ui| {
+                        egui::Grid::new(format!("stage_{i}")).show(ui, |ui| {
+                            ui.label("Name");
+                            ui.text_edit_singleline(&mut st.name);
+                            ui.end_row();
+                            ui.label("Kind");
+                            egui::ComboBox::from_id_salt(format!("stage_kind_{i}"))
+                                .selected_text(&st.kind)
+                                .show_ui(ui, |ui| {
+                                    for v in ["excavation", "fill"] {
+                                        ui.selectable_value(&mut st.kind, v.to_string(), v);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("x1");
+                            ui.add(egui::DragValue::new(&mut st.x1));
+                            ui.end_row();
+                            ui.label("x2");
+                            ui.add(egui::DragValue::new(&mut st.x2));
+                            ui.end_row();
+                            ui.label("y1");
+                            ui.add(egui::DragValue::new(&mut st.y1));
+                            ui.end_row();
+                            ui.label("y2");
+                            ui.add(egui::DragValue::new(&mut st.y2));
+                            ui.end_row();
+                            ui.label("Level [m]");
+                            ui.add(egui::DragValue::new(&mut st.level));
+                            ui.end_row();
+                            ui.label("Batter H:V");
+                            ui.add(egui::DragValue::new(&mut st.batter));
+                            ui.end_row();
+                            ui.label("Fill material");
+                            ui.text_edit_singleline(&mut st.fill_material);
+                            ui.end_row();
+                        });
+                        if ui.button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
                 }
                 if let Some(i) = remove {
                     self.project.stages.remove(i);
@@ -2536,18 +2742,12 @@ impl App {
                 ui.separator();
                 if ui
                     .add_enabled(
-                        !self.project.stages.is_empty(),
+                        self.job.is_none() && !self.project.stages.is_empty(),
                         egui::Button::new("Run staged analysis"),
                     )
                     .clicked()
                 {
-                    match run_staged_analysis_3d(&self.project, None, None) {
-                        Ok(results) => {
-                            self.stage_results = results;
-                            self.status = "Staged analysis complete.".into();
-                        }
-                        Err(e) => self.status = format!("Staged analysis failed: {e}"),
-                    }
+                    self.start_staged();
                 }
                 if !self.stage_results.is_empty() {
                     egui::Grid::new("stage_results")
@@ -2634,20 +2834,12 @@ impl App {
             .open(&mut open)
             .default_width(520.0)
             .show(ctx, |ui| {
-                if ui.button("Compute 2D cross-section").clicked() {
-                    match compare_2d_cross_section(
-                        &self.project,
-                        self.results.as_ref(),
-                        None,
-                        50,
-                        121,
-                    ) {
-                        Ok(r) => {
-                            self.status = format!("2D section at y = {:.2} m computed.", r.y0);
-                            self.cross_result = Some(r);
-                        }
-                        Err(e) => self.status = format!("Cross-section failed: {e}"),
-                    }
+                let idle = self.job.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Compute 2D cross-section"))
+                    .clicked()
+                {
+                    self.start_cross_section();
                 }
                 if let Some(r) = &self.cross_result {
                     ui.label(format!("Section y = {:.2} m", r.y0));
@@ -2723,40 +2915,18 @@ impl App {
                     ui.add(egui::DragValue::new(&mut self.prob.n_points).range(3..=51));
                     ui.end_row();
                 });
-                if ui.button("Run probabilistic analysis").clicked() {
-                    let specs = auto_var_specs(&self.project);
-                    match run_probabilistic_3d(
-                        &self.project,
-                        &specs,
-                        self.prob.n_samples,
-                        &self.prob.sampling,
-                        self.prob.fixed_surface,
-                        self.results.as_ref().map(|r| &r.critical_surface),
-                        None,
-                        self.prob.seed,
-                    ) {
-                        Ok(r) => {
-                            self.status =
-                                format!("Reliability: Pf = {:.4}, β = {:.3}", r.pf, r.beta_normal);
-                            self.prob_result = Some(r);
-                        }
-                        Err(e) => self.status = format!("Probabilistic analysis failed: {e}"),
-                    }
+                let idle = self.job.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Run probabilistic analysis"))
+                    .clicked()
+                {
+                    self.start_probabilistic();
                 }
-                if ui.button("Run tornado sensitivity").clicked() {
-                    match run_sensitivity_3d(
-                        &self.project,
-                        None,
-                        self.prob.n_points,
-                        self.results.as_ref().map(|r| &r.critical_surface),
-                        None,
-                    ) {
-                        Ok(curves) => {
-                            self.status = "Sensitivity analysis complete.".into();
-                            self.sensitivity = curves;
-                        }
-                        Err(e) => self.status = format!("Sensitivity failed: {e}"),
-                    }
+                if ui
+                    .add_enabled(idle, egui::Button::new("Run tornado sensitivity"))
+                    .clicked()
+                {
+                    self.start_sensitivity();
                 }
                 if let Some(r) = &self.prob_result {
                     ui.separator();
@@ -2833,32 +3003,12 @@ impl App {
                         });
                     ui.end_row();
                 });
-                if ui.button("Compute ky & Newmark").clicked() {
-                    match find_yield_acceleration_3d(
-                        &self.project,
-                        self.results.as_ref().map(|r| &r.critical_surface),
-                        Some(&self.seismic.method),
-                        self.seismic.kh_max,
-                        1e-4,
-                    ) {
-                        Ok(ky) => {
-                            let newmark = if ky.converged && ky.ky_g > 0.0 {
-                                estimate_newmark_displacement_3d(
-                                    ky.ky_g,
-                                    self.seismic.pga_g,
-                                    self.seismic.mw,
-                                    None,
-                                    None,
-                                )
-                                .ok()
-                            } else {
-                                None
-                            };
-                            self.status = format!("ky = {:.4} g", ky.ky_g);
-                            self.seismic_result = Some((ky, newmark));
-                        }
-                        Err(e) => self.status = format!("Seismic analysis failed: {e}"),
-                    }
+                let idle = self.job.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Compute ky & Newmark"))
+                    .clicked()
+                {
+                    self.start_seismic();
                 }
                 if let Some((ky, nm)) = &self.seismic_result {
                     ui.separator();
@@ -2926,15 +3076,24 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_compute(ctx);
+        self.frame(ctx);
+    }
+}
+
+impl App {
+    fn frame(&mut self, ctx: &egui::Context) {
+        self.poll_job(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
             self.start_compute();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Z) && i.modifiers.ctrl) {
-            self.undo();
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Y) && i.modifiers.ctrl) {
-            self.redo();
+        // A focused text field handles its own Ctrl+Z / Ctrl+Y.
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Z) && i.modifiers.ctrl) {
+                self.undo();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Y) && i.modifiers.ctrl) {
+                self.redo();
+            }
         }
         self.draw_menu(ctx);
         self.draw_toolbar(ctx);
@@ -2954,7 +3113,55 @@ impl eframe::App for App {
             }
         });
         self.draw_windows(ctx);
+        // Record edits once the interaction is over, not on every drag frame.
+        let acted = ctx.input(|i| {
+            !i.pointer.any_down()
+                && i.events.iter().any(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::MouseMoved(_)
+                            | egui::Event::PointerGone
+                    )
+                })
+        });
+        if acted && !ctx.wants_keyboard_input() {
+            self.sync_project();
+        }
     }
+}
+
+/// A single-line name editor that reports the new name when editing ends.
+fn name_field(
+    ui: &mut egui::Ui,
+    key: impl std::hash::Hash,
+    current: &str,
+    edit: &mut Option<(egui::Id, String)>,
+) -> Option<String> {
+    let id = ui.make_persistent_id(key);
+    let mut text = match edit {
+        Some((editing, text)) if *editing == id => text.clone(),
+        _ => current.to_string(),
+    };
+    let response = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+    if response.lost_focus() {
+        *edit = None;
+        return (text != current).then_some(text);
+    }
+    if response.has_focus() {
+        *edit = Some((id, text));
+    } else if edit.as_ref().is_some_and(|(editing, _)| *editing == id) {
+        *edit = None;
+    }
+    None
+}
+
+/// `"{prefix} {n}"` for the first `n` not already taken.
+fn unused_name(prefix: &str, taken: &[String]) -> String {
+    (taken.len() + 1..)
+        .map(|n| format!("{prefix} {n}"))
+        .find(|name| !taken.contains(name))
+        .expect("an unused number exists")
 }
 
 fn model_label(code: &str) -> String {
@@ -3046,43 +3253,97 @@ fn horizon_bounds(h: &HorizonSurface) -> (f64, f64, f64, f64, f64) {
     }
 }
 
-fn auto_var_specs(project: &Project3D) -> Vec<RandomVarSpec3D> {
-    let mut specs = Vec::new();
-    for m in &project.materials {
-        if m.model == "MC" && m.c > 0.0 {
-            specs.push(RandomVarSpec3D {
-                param: "c".into(),
-                material_name: Some(m.name.clone()),
-                distribution: "normal".into(),
-                std: 0.0,
-                cov: Some(0.25),
-                min_val: Some(0.0),
-                max_val: None,
-                mode_val: None,
-            });
-        }
-        if m.model == "MC" && m.phi > 0.0 {
-            specs.push(RandomVarSpec3D {
-                param: "phi".into(),
-                material_name: Some(m.name.clone()),
-                distribution: "normal".into(),
-                std: 0.0,
-                cov: Some(0.15),
-                min_val: Some(0.0),
-                max_val: Some(60.0),
-                mode_val: None,
-            });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Run one UI frame, as after a key release (which records pending edits).
+    fn frame(app: &mut App, ctx: &egui::Context) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::F1,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn finish_job(app: &mut App, ctx: &egui::Context) {
+        let start = Instant::now();
+        while app.job.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(120), "{}", app.status);
+            std::thread::sleep(Duration::from_millis(5));
+            frame(app, ctx);
         }
     }
-    specs.push(RandomVarSpec3D {
-        param: "kh".into(),
-        material_name: None,
-        distribution: "normal".into(),
-        std: 0.05,
-        cov: None,
-        min_val: Some(0.0),
-        max_val: Some(0.5),
-        mode_val: None,
-    });
-    specs
+
+    fn open_all_windows(app: &mut App) {
+        for flag in [
+            &mut app.show_param,
+            &mut app.show_materials,
+            &mut app.show_analysis,
+            &mut app.show_loads,
+            &mut app.show_weak,
+            &mut app.show_stages,
+            &mut app.show_columns,
+            &mut app.show_cross,
+            &mut app.show_prob,
+            &mut app.show_seismic,
+            &mut app.show_about,
+        ] {
+            *flag = true;
+        }
+    }
+
+    #[test]
+    fn windows_leave_the_model_alone_and_jobs_deliver_until_it_changes() {
+        let ctx = egui::Context::default();
+        let mut app = App::empty();
+        app.load_example("reinforced_valley_3d");
+        app.project.stages.push(Default::default());
+        app.prob.n_samples = 8;
+        app.prob.n_points = 3;
+        open_all_windows(&mut app);
+        frame(&mut app, &ctx);
+        let drawn = app.project.to_json();
+
+        app.start_compute();
+        finish_job(&mut app, &ctx);
+        assert!(app.results.is_some(), "{}", app.status);
+        app.start_cross_section();
+        finish_job(&mut app, &ctx);
+        assert!(app.cross_result.is_some(), "{}", app.status);
+        app.start_probabilistic();
+        finish_job(&mut app, &ctx);
+        assert!(app.prob_result.is_some(), "{}", app.status);
+        app.start_sensitivity();
+        finish_job(&mut app, &ctx);
+        assert!(!app.sensitivity.is_empty(), "{}", app.status);
+        app.start_seismic();
+        finish_job(&mut app, &ctx);
+        assert!(app.seismic_result.is_some(), "{}", app.status);
+        app.start_staged();
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.stage_results.len(), 2, "{}", app.status);
+        // Drawing every window neither edits the model nor drops results.
+        assert_eq!(drawn, app.project.to_json());
+        assert!(app.results.is_some());
+
+        // An edit invalidates results, including those of a running job.
+        app.start_compute();
+        app.project.materials[0].c += 1.0;
+        frame(&mut app, &ctx);
+        assert!(app.job.is_none() && app.results.is_none() && app.prob_result.is_none());
+        app.undo();
+        assert_eq!(drawn, app.project.to_json());
+    }
 }

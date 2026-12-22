@@ -359,9 +359,10 @@ pub fn run_probabilistic_3d(
     let mut fos_arr = vec![f64::NAN; n_samples];
     if fixed_surface {
         let fast_model = project.build_model()?.bake_horizon_grids(121, 121);
+        // Weights and pore pressures (ru) are column properties: rebuild them.
         let re_discretize = var_specs
             .iter()
-            .any(|s| s.param == "gamma" || s.param == "gamma_sat");
+            .any(|s| matches!(s.param.as_str(), "gamma" | "gamma_sat" | "ru"));
         let base_opts = project.build_column_options(None)?;
         let base_cols = discretize_columns(
             &fast_model,
@@ -424,19 +425,6 @@ pub fn run_probabilistic_3d(
                 c.materials = mats_i;
                 c.kh = kh_i;
                 c.kv = kv_i;
-                if an.pore_mode == "ru" && (ru_i - an.ru).abs() > 1e-12 {
-                    c.u =
-                        c.w.iter()
-                            .zip(&c.d_a)
-                            .map(|(w, a)| (ru_i * w / a.max(1e-12)).max(0.0))
-                            .collect();
-                    c.sigma_v_eff =
-                        c.w.iter()
-                            .zip(&c.d_a)
-                            .zip(&c.u)
-                            .map(|((w, a), u)| (w / a - u).max(0.0))
-                            .collect();
-                }
                 c
             };
             let res = solve_surface_3d(
@@ -530,6 +518,44 @@ pub fn run_probabilistic_3d(
         sampling: sampling.to_string(),
         fixed_surface,
     })
+}
+
+/// Uncertain variables proposed for a reliability run: the strength parameters
+/// of each material, and `kh` only when the model already has a seismic load.
+pub fn default_random_specs_3d(project: &Project3D) -> Vec<RandomVarSpec3D> {
+    let normal =
+        |param: &str, material: Option<&str>, cov: f64, max_val: Option<f64>| RandomVarSpec3D {
+            param: param.into(),
+            material_name: material.map(str::to_string),
+            distribution: "normal".into(),
+            std: 0.0,
+            cov: Some(cov),
+            min_val: Some(0.0),
+            max_val,
+            mode_val: None,
+        };
+    let mut specs = Vec::new();
+    for m in &project.materials {
+        let name = Some(m.name.as_str());
+        if m.model == "MC" && m.c > 0.0 {
+            specs.push(normal("c", name, 0.25, None));
+        }
+        if m.model == "MC" && m.phi > 0.0 {
+            specs.push(normal("phi", name, 0.15, Some(60.0)));
+        }
+        if m.model == "UD" && m.su > 0.0 {
+            specs.push(normal("su", name, 0.2, None));
+        }
+    }
+    let kh = project.analysis.kh;
+    if kh > 0.0 {
+        specs.push(RandomVarSpec3D {
+            std: 0.05,
+            cov: None,
+            ..normal("kh", None, 0.0, Some((2.0 * kh).max(0.5)))
+        });
+    }
+    specs
 }
 
 pub fn default_sensitivity_specs_3d(

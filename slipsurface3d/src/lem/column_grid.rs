@@ -128,7 +128,16 @@ pub struct ColumnGrid {
     pub fy_active: Vec<f64>,
     pub fx_passive: Vec<f64>,
     pub fy_passive: Vec<f64>,
+    /// Azimuth-independent load moments `Σ(x·Fz − z·Fx)` and `Σ(y·Fz − z·Fy)`.
+    pub mx_active: Vec<f64>,
+    pub my_active: Vec<f64>,
+    pub mx_passive: Vec<f64>,
+    pub my_passive: Vec<f64>,
+    /// Tension-crack water force (global X, Y) and its first moment `Σ z·F`.
+    pub crack_water_xy: [f64; 2],
+    pub crack_water_z_xy: [f64; 2],
     pub crack_water_force_s: f64,
+    pub crack_water_force_t: f64,
     pub crack_water_moment: f64,
     pub support_hits: Vec<SupportHit3D>,
 }
@@ -153,102 +162,109 @@ impl ColumnGrid {
         self.w.iter().map(|w| w * self.kh).collect()
     }
 
-    /// Re-orient the sliding-frame projections to a new azimuth.
-    pub fn reproject_azimuth(&self, new_azimuth_deg: f64) -> ColumnGrid {
-        let az = new_azimuth_deg.rem_euclid(360.0);
+    /// Add a force (global components) applied at `point` to column `col`.
+    /// Call `orient` afterwards to refresh the sliding-frame components.
+    pub fn add_force(&mut self, col: usize, passive: bool, point: [f64; 3], force: [f64; 3]) {
+        let (fx, fy, qz, mx, my) = if passive {
+            (
+                &mut self.fx_passive,
+                &mut self.fy_passive,
+                &mut self.qz_passive,
+                &mut self.mx_passive,
+                &mut self.my_passive,
+            )
+        } else {
+            (
+                &mut self.fx_active,
+                &mut self.fy_active,
+                &mut self.qz_active,
+                &mut self.mx_active,
+                &mut self.my_active,
+            )
+        };
+        fx[col] += force[0];
+        fy[col] += force[1];
+        qz[col] += force[2];
+        mx[col] += point[0] * force[2] - point[2] * force[0];
+        my[col] += point[1] * force[2] - point[2] * force[1];
+    }
+
+    /// Compute every quantity that depends on the sliding azimuth.
+    pub fn orient(&mut self, azimuth_deg: f64) {
+        let az = azimuth_deg.rem_euclid(360.0);
         let psi = az.to_radians();
         let (sx, sy) = (psi.cos(), psi.sin());
         let (tx, ty) = (-sy, sx);
         let n = self.n();
-        let mut s = vec![0.0; n];
-        let mut t = vec![0.0; n];
-        let mut tan_as = vec![0.0; n];
-        let mut tan_at = vec![0.0; n];
-        let mut alpha_s = vec![0.0; n];
-        let mut sin_as = vec![0.0; n];
-        let mut cos_as = vec![0.0; n];
-        let mut ns = vec![0.0; n];
-        let mut nt = vec![0.0; n];
         for i in 0..n {
-            s[i] = self.x[i] * sx + self.y[i] * sy;
-            t[i] = self.x[i] * tx + self.y[i] * ty;
-            tan_as[i] = -(self.dz_dx[i] * sx + self.dz_dy[i] * sy);
-            tan_at[i] = -(self.dz_dx[i] * tx + self.dz_dy[i] * ty);
-            alpha_s[i] = tan_as[i].atan();
-            sin_as[i] = alpha_s[i].sin();
-            cos_as[i] = alpha_s[i].cos();
-            ns[i] = tan_as[i] / self.jacobian[i];
-            nt[i] = tan_at[i] / self.jacobian[i];
+            let tan_as = -(self.dz_dx[i] * sx + self.dz_dy[i] * sy);
+            let tan_at = -(self.dz_dx[i] * tx + self.dz_dy[i] * ty);
+            let alpha = tan_as.atan();
+            self.s[i] = self.x[i] * sx + self.y[i] * sy;
+            self.t[i] = self.x[i] * tx + self.y[i] * ty;
+            self.tan_alpha_s[i] = tan_as;
+            self.tan_alpha_t[i] = tan_at;
+            self.alpha_s[i] = alpha;
+            self.sin_alpha_s[i] = alpha.sin();
+            self.cos_alpha_s[i] = alpha.cos();
+            self.ns[i] = tan_as / self.jacobian[i];
+            self.nt[i] = tan_at / self.jacobian[i];
         }
-        let (sc, zc) = if let Some((c, z)) = self.surface.rotation_center_sz(az) {
-            (c, z)
-        } else {
-            let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
-            let s_max = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (sc, zc) = self.surface.rotation_center_sz(az).unwrap_or_else(|| {
+            let s_min = self.s.iter().copied().fold(f64::INFINITY, f64::min);
+            let s_max = self.s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let z_max = self.z_top.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             (
                 0.5 * (s_min + s_max),
                 z_max + 0.6 * (s_max - s_min).max(1.0),
             )
-        };
-        let zero = vec![0.0; n];
-        let fx_a = if self.fx_active.len() == n {
-            self.fx_active.clone()
-        } else {
-            zero.clone()
-        };
-        let fy_a = if self.fy_active.len() == n {
-            self.fy_active.clone()
-        } else {
-            zero.clone()
-        };
-        let fx_p = if self.fx_passive.len() == n {
-            self.fx_passive.clone()
-        } else {
-            zero.clone()
-        };
-        let fy_p = if self.fy_passive.len() == n {
-            self.fy_passive.clone()
-        } else {
-            zero.clone()
-        };
-        let mut qs_a = vec![0.0; n];
-        let mut qt_a = vec![0.0; n];
-        let mut qs_p = vec![0.0; n];
-        let mut qt_p = vec![0.0; n];
-        let mut ms_a = vec![0.0; n];
-        let mut ms_p = vec![0.0; n];
-        for i in 0..n {
-            qs_a[i] = fx_a[i] * sx + fy_a[i] * sy;
-            qt_a[i] = fx_a[i] * tx + fy_a[i] * ty;
-            qs_p[i] = fx_p[i] * sx + fy_p[i] * sy;
-            qt_p[i] = fx_p[i] * tx + fy_p[i] * ty;
-            ms_a[i] = (s[i] - sc) * self.qz_active[i] - (self.z_top[i] - zc) * qs_a[i];
-            ms_p[i] = (s[i] - sc) * self.qz_passive[i] - (self.z_base[i] - zc) * qs_p[i];
+        });
+
+        // A micropile resists along the column base, opposite to sliding.
+        for k in 0..self.support_hits.len() {
+            let hit = &self.support_hits[k];
+            if hit.kind != "micropile" {
+                continue;
+            }
+            let (col, cap, point, old) =
+                (hit.col_idx, hit.capacity_kn, hit.hit_xyz, hit.force_xyz_kn);
+            let passive = hit.application == "passive";
+            let (ca, sa) = (self.cos_alpha_s[col], self.sin_alpha_s[col]);
+            let new = [-ca * sx * cap, -ca * sy * cap, sa * cap];
+            let delta = [new[0] - old[0], new[1] - old[1], new[2] - old[2]];
+            self.add_force(col, passive, point, delta);
+            self.support_hits[k].force_xyz_kn = new;
         }
+
+        for i in 0..n {
+            let qs_a = self.fx_active[i] * sx + self.fy_active[i] * sy;
+            let qs_p = self.fx_passive[i] * sx + self.fy_passive[i] * sy;
+            self.qs_active[i] = qs_a;
+            self.qs_passive[i] = qs_p;
+            self.qt_active[i] = self.fx_active[i] * tx + self.fy_active[i] * ty;
+            self.qt_passive[i] = self.fx_passive[i] * tx + self.fy_passive[i] * ty;
+            // M = (s - sc)·Fz - (z - zc)·Fs about the rotation axis.
+            self.ms_active[i] = sx * self.mx_active[i] + sy * self.my_active[i]
+                - sc * self.qz_active[i]
+                + zc * qs_a;
+            self.ms_passive[i] = sx * self.mx_passive[i] + sy * self.my_passive[i]
+                - sc * self.qz_passive[i]
+                + zc * qs_p;
+        }
+        let [cfx, cfy] = self.crack_water_xy;
+        let [czx, czy] = self.crack_water_z_xy;
+        self.crack_water_force_s = cfx * sx + cfy * sy;
+        self.crack_water_force_t = cfx * tx + cfy * ty;
+        self.crack_water_moment = zc * self.crack_water_force_s - (czx * sx + czy * sy);
+        self.azimuth_deg = az;
+        self.sc = sc;
+        self.zc = zc;
+    }
+
+    /// Re-orient the sliding-frame projections to a new azimuth.
+    pub fn reproject_azimuth(&self, new_azimuth_deg: f64) -> ColumnGrid {
         let mut out = self.clone();
-        out.azimuth_deg = az;
-        out.s = s;
-        out.t = t;
-        out.sc = sc;
-        out.zc = zc;
-        out.tan_alpha_s = tan_as;
-        out.tan_alpha_t = tan_at;
-        out.alpha_s = alpha_s;
-        out.sin_alpha_s = sin_as;
-        out.cos_alpha_s = cos_as;
-        out.ns = ns;
-        out.nt = nt;
-        out.qs_active = qs_a;
-        out.qt_active = qt_a;
-        out.qs_passive = qs_p;
-        out.qt_passive = qt_p;
-        out.ms_active = ms_a;
-        out.ms_passive = ms_p;
-        out.fx_active = fx_a;
-        out.fy_active = fy_a;
-        out.fx_passive = fx_p;
-        out.fy_passive = fy_p;
+        out.orient(new_azimuth_deg);
         out
     }
 }

@@ -4,12 +4,12 @@ use serde_json::{json, Value};
 
 use crate::analysis::{run_analysis_3d, AnalysisResults3D};
 use crate::design::apply_design_to_loads;
-use crate::geometry::surfaces::{EllipsoidSurface, SlipSurface};
-use crate::geometry::terrain::{HorizonSurface, SlopeModel3D, WeakLayer3D};
+use crate::geometry::surfaces::{EllipsoidSurface, MeshSurface, SlipSurface};
+use crate::geometry::terrain::{upper_profile_xz, HorizonSurface, SlopeModel3D, WeakLayer3D};
 use crate::lem::column_grid::ColumnOptions;
 use crate::lem::columns::discretize_columns;
 use crate::lem::solve_surface_3d;
-use crate::loads::{LoadSet3D, PatchLoad3D};
+use crate::loads::{Bolt3D, LoadSet3D, PatchLoad3D, PointLoad3D};
 use crate::project_model::Project3D;
 
 #[derive(Clone, Debug)]
@@ -26,6 +26,115 @@ pub struct CrossSection2DResult {
     pub primary_fos_3d: f64,
     pub primary_fos_2d: f64,
     pub primary_ratio_3d_2d: f64,
+}
+
+/// A set of identical actions repeated along y.
+struct Row {
+    /// Index of the first member.
+    member: usize,
+    /// Out-of-plane spacing: the 3D action per metre is `member / spacing`.
+    spacing: f64,
+    /// The y interval the row covers.
+    span: (f64, f64),
+}
+
+/// Group `(section-plane geometry, y)` items into rows. A geometry that occurs
+/// at a single y is spread over `isolated`, if it lies within that interval.
+fn rows_along_y<K: PartialEq>(items: &[(K, f64)], isolated: (f64, f64)) -> Vec<Row> {
+    let mut groups: Vec<(usize, Vec<f64>)> = Vec::new();
+    for (i, (key, y)) in items.iter().enumerate() {
+        match groups.iter_mut().find(|(first, _)| items[*first].0 == *key) {
+            Some((_, ys)) => ys.push(*y),
+            None => groups.push((i, vec![*y])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(member, mut ys)| {
+            let count = ys.len() as f64;
+            ys.sort_by(f64::total_cmp);
+            ys.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            let (lo, hi) = (ys[0], ys[ys.len() - 1]);
+            let (spacing, span) = if ys.len() > 1 {
+                let gap = (hi - lo) / (ys.len() - 1) as f64;
+                (
+                    gap * ys.len() as f64 / count,
+                    (lo - 0.5 * gap, hi + 0.5 * gap),
+                )
+            } else {
+                if lo < isolated.0 || lo > isolated.1 {
+                    return None;
+                }
+                ((isolated.1 - isolated.0).max(1e-9) / count, isolated)
+            };
+            Some(Row {
+                member,
+                spacing,
+                span,
+            })
+        })
+        .collect()
+}
+
+fn covers(span: (f64, f64), y: f64) -> bool {
+    y >= span.0.min(span.1) - 1e-9 && y <= span.0.max(span.1) + 1e-9
+}
+
+/// The 3D loads and supports met by the section at `y`, each with the spacing
+/// that converts it to a value per metre of width.
+struct SectionActions {
+    patch_loads: Vec<PatchLoad3D>,
+    point_loads: Vec<(PointLoad3D, f64)>,
+    bolts: Vec<(Bolt3D, f64)>,
+}
+
+fn section_actions(loads: &LoadSet3D, y: f64, isolated: (f64, f64)) -> SectionActions {
+    let key = |v: &[f64]| -> Vec<i64> { v.iter().map(|x| (x * 1e3).round() as i64).collect() };
+    let points: Vec<_> = loads
+        .point_loads
+        .iter()
+        .map(|p| {
+            let k = key(&[p.x, p.z, p.magnitude_kn, p.azimuth_deg, p.plunge_deg]);
+            (k, p.y)
+        })
+        .collect();
+    let bolts: Vec<_> = loads
+        .bolts
+        .iter()
+        .map(|b| {
+            let st = &b.support_type;
+            let k = key(&[
+                b.head_xyz[0],
+                b.head_xyz[2],
+                b.tip_xyz[0],
+                b.tip_xyz[2],
+                st.tensile_kn,
+                st.plate_kn,
+                st.bond_strength_kn_m,
+                st.bond_length_m,
+                st.pile_shear_kn,
+            ]);
+            ((k, st.kind.clone(), st.application.clone()), b.head_xyz[1])
+        })
+        .collect();
+    SectionActions {
+        patch_loads: loads
+            .patch_loads
+            .iter()
+            .filter(|p| covers((p.y1, p.y2), y))
+            .cloned()
+            .collect(),
+        point_loads: rows_along_y(&points, isolated)
+            .into_iter()
+            .filter(|row| covers(row.span, y))
+            .map(|row| (loads.point_loads[row.member].clone(), row.spacing))
+            .collect(),
+        bolts: rows_along_y(&bolts, isolated)
+            .into_iter()
+            .filter(|row| covers(row.span, y))
+            .map(|row| (loads.bolts[row.member].clone(), row.spacing))
+            .collect(),
+    }
 }
 
 pub fn compare_2d_cross_section(
@@ -191,21 +300,56 @@ pub fn compare_2d_cross_section(
         extruded_mesh_section(surf3d, &mdl3d, y_sec, y_lo, y_hi)?
     };
 
-    let mut patch_2d: Vec<PatchLoad3D> = Vec::new();
-    for pl in &project.patch_loads {
-        if pl.y1 <= y_sec && y_sec <= pl.y2 {
-            patch_2d.push(PatchLoad3D {
-                y1: y_lo,
-                y2: y_hi,
-                ..pl.clone()
-            });
-        }
-    }
     let col_opts_3d = project.build_column_options(Some(res3d.governing_kv))?;
     let az_2d = if res3d.columns.azimuth_deg < 90.0 || res3d.columns.azimuth_deg > 270.0 {
         0.0
     } else {
         180.0
+    };
+    // Everything the 2D slab needs, per metre of width.
+    let cols_3d = &res3d.columns;
+    let y_min = cols_3d.y.iter().copied().fold(f64::INFINITY, f64::min);
+    let y_max = cols_3d.y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let loads_3d = project.characteristic_loads();
+    let actions = section_actions(
+        &loads_3d,
+        y_sec,
+        (y_min - 0.5 * cols_3d.dy, y_max + 0.5 * cols_3d.dy),
+    );
+    let loads_2d = LoadSet3D {
+        patch_loads: actions
+            .patch_loads
+            .into_iter()
+            .map(|pl| PatchLoad3D {
+                y1: y_lo,
+                y2: y_hi,
+                ..pl
+            })
+            .collect(),
+        point_loads: actions
+            .point_loads
+            .into_iter()
+            .map(|(p, spacing)| PointLoad3D {
+                y: y_sec,
+                magnitude_kn: p.magnitude_kn / spacing,
+                ..p
+            })
+            .collect(),
+        bolts: actions
+            .bolts
+            .into_iter()
+            .map(|(mut b, spacing)| {
+                b.head_xyz[1] = y_sec;
+                b.tip_xyz[1] = y_sec;
+                let st = &mut b.support_type;
+                st.tensile_kn /= spacing;
+                st.plate_kn /= spacing;
+                st.bond_strength_kn_m /= spacing;
+                st.pile_shear_kn /= spacing;
+                b
+            })
+            .collect(),
+        tension_crack: loads_3d.tension_crack.clone(),
     };
     let opts_2d = ColumnOptions {
         nx: n_slices_2d.max(12),
@@ -220,15 +364,7 @@ pub fn compare_2d_cross_section(
         azimuth_deg: az_2d,
         min_depth: col_opts_3d.min_depth,
         min_columns: 4,
-        loads: Some(apply_design_to_loads(
-            LoadSet3D {
-                patch_loads: patch_2d,
-                point_loads: Vec::new(),
-                bolts: Vec::new(),
-                tension_crack: project.tension_crack.clone(),
-            },
-            &project.design,
-        )),
+        loads: Some(apply_design_to_loads(loads_2d, &project.design)),
         pore_pressure_fn: col_opts_3d.pore_pressure_fn.clone(),
     };
     let materials = project.build_materials();
@@ -316,18 +452,154 @@ fn extruded_mesh_section(
             "3D slip surface has insufficient active trace at section y={y_sec:.3} m."
         ));
     }
-    let mut vertices = Vec::new();
-    for &i in &valid {
-        vertices.push([dense[i], y_lo, z[i]]);
+    let m = valid.len();
+    let mut vertices = Vec::with_capacity(2 * m);
+    for y in [y_lo, y_hi] {
+        vertices.extend(valid.iter().map(|&i| [dense[i], y, z[i]]));
     }
-    for &i in &valid {
-        vertices.push([dense[i], y_hi, z[i]]);
+    let mut faces = Vec::new();
+    for k in 0..m - 1 {
+        // Do not bridge gaps in the trace.
+        if valid[k + 1] == valid[k] + 1 {
+            faces.push([k, k + 1, m + k]);
+            faces.push([k + 1, m + k + 1, m + k]);
+        }
     }
-    Ok(SlipSurface::Mesh {
-        vertices,
-        faces: None,
-        auto_orient: true,
-    })
+    Ok(SlipSurface::Mesh(MeshSurface::new(vertices, Some(faces))))
+}
+
+/// Top curve of each material zone on section `y`, from the ground downwards.
+fn section_zones(mdl: &SlopeModel3D, xs: &[f64], y: f64) -> Vec<(String, Vec<f64>)> {
+    let sample = |h: &HorizonSurface| -> Vec<f64> { xs.iter().map(|&x| h.z_at(x, y)).collect() };
+    let mut zones: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut ceiling = sample(&mdl.ground);
+    // Each fill lies between the ceiling and the ground it was placed on.
+    for (material, base) in mdl.fill_layers.iter().rev() {
+        zones.push((material.clone(), ceiling.clone()));
+        for (c, b) in ceiling.iter_mut().zip(sample(base)) {
+            *c = c.min(b);
+        }
+    }
+    let clip =
+        |top: &[f64]| -> Vec<f64> { top.iter().zip(&ceiling).map(|(t, c)| t.min(*c)).collect() };
+    if !mdl.profile_regions.is_empty() {
+        let mut regions: Vec<(String, Vec<f64>)> = mdl
+            .profile_regions
+            .iter()
+            .map(|r| {
+                let top = HorizonSurface::from_extruded(upper_profile_xz(&r.exterior, 81), "");
+                (r.material.clone(), clip(&sample(&top)))
+            })
+            .collect();
+        let height = |z: &[f64]| z.iter().sum::<f64>();
+        regions.sort_by(|a, b| height(&b.1).total_cmp(&height(&a.1)));
+        zones.extend(regions);
+    } else {
+        // Later layers override earlier ones, so a zone's top is the highest
+        // top among itself and the layers after it.
+        let mut below = vec![f64::NEG_INFINITY; xs.len()];
+        let mut stacked = Vec::new();
+        for (i, (material, horizon)) in mdl.layers.iter().enumerate().rev() {
+            for (acc, z) in below.iter_mut().zip(sample(horizon)) {
+                *acc = acc.max(z);
+            }
+            let top = if i == 0 {
+                ceiling.clone()
+            } else {
+                clip(&below)
+            };
+            stacked.push((material.clone(), top));
+        }
+        zones.extend(stacked.into_iter().rev());
+    }
+    zones
+}
+
+/// Loads and supports of the section in the 2D project's vocabulary.
+fn section_loads_json(
+    project: &Project3D,
+    mdl: &SlopeModel3D,
+    y: f64,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let actions = section_actions(&project.characteristic_loads(), y, (mdl.y_min, mdl.y_max));
+    let line = |x: f64, z: f64, force: [f64; 3]| {
+        json!({
+            "kind": "line",
+            "point": [x, z],
+            "magnitude": force[0].hypot(force[2]),
+            "angle": force[2].atan2(force[0]).to_degrees().rem_euclid(360.0),
+        })
+    };
+    let mut loads = Vec::new();
+    for pl in &actions.patch_loads {
+        let q2 = pl.q2.unwrap_or(pl.q1);
+        if (pl.plunge_deg - 90.0).abs() < 1e-9 {
+            loads.push(json!({
+                "kind": "distributed",
+                "points": [[pl.x1, mdl.ground_z(pl.x1, y)], [pl.x2, mdl.ground_z(pl.x2, y)]],
+                "q": [pl.q1, q2],
+                "orientation": "vertical",
+            }));
+        } else {
+            // The 2D format has no inclined pressure: use equivalent line loads.
+            let parts = 10;
+            let dir = pl.unit_direction_xyz();
+            let width = (pl.x2 - pl.x1).abs() / parts as f64;
+            for k in 0..parts {
+                let x = pl.x1.min(pl.x2) + (k as f64 + 0.5) * width;
+                let f = pl.pressure_at(x, y) * width;
+                loads.push(line(x, mdl.ground_z(x, y), dir.map(|d| d * f)));
+            }
+        }
+    }
+    for (p, spacing) in &actions.point_loads {
+        loads.push(line(p.x, p.z, p.force_xyz().map(|f| f / spacing)));
+    }
+
+    let mut types: Vec<Value> = Vec::new();
+    let mut supports = Vec::new();
+    for (bolt, spacing) in &actions.bolts {
+        let st = &bolt.support_type;
+        // The 2D importer does not accept spacings below 0.5 m.
+        let out_spacing = spacing.max(0.5);
+        let k = out_spacing / spacing;
+        let mut entry = json!({
+            "name": st.name,
+            "kind": st.kind,
+            "spacing": out_spacing,
+            "tensile": st.tensile_kn * k,
+            "plate": st.plate_kn * k,
+            "bond_strength": st.bond_strength_kn_m * k,
+            "bond_length": st.bond_length_m,
+            "pile_shear": st.pile_shear_kn * k,
+            "application": st.application,
+            "color": st.color,
+        });
+        // Reuse an identical type; otherwise make the name unique.
+        let mut n = 1;
+        let name = loop {
+            let name = if n == 1 {
+                st.name.clone()
+            } else {
+                format!("{} ({n})", st.name)
+            };
+            entry["name"] = json!(name);
+            match types.iter().find(|t| t["name"] == entry["name"]) {
+                Some(existing) if *existing != entry => n += 1,
+                Some(_) => break name,
+                None => {
+                    types.push(entry);
+                    break name;
+                }
+            }
+        };
+        supports.push(json!({
+            "type": name,
+            "a": [bolt.head_xyz[0], bolt.head_xyz[2]],
+            "b": [bolt.tip_xyz[0], bolt.tip_xyz[2]],
+        }));
+    }
+    (loads, types, supports)
 }
 
 pub fn build_2d_slp_dict(
@@ -337,37 +609,53 @@ pub fn build_2d_slp_dict(
 ) -> Result<Value, String> {
     let mdl = project.build_model()?;
     let y_sec = y0.unwrap_or(0.5 * (mdl.y_min + mdl.y_max));
-    let xs: Vec<f64> = (0..n_pts.max(11))
+    let mut xs: Vec<f64> = (0..n_pts.max(11))
         .map(|i| mdl.x_min + (mdl.x_max - mdl.x_min) * i as f64 / (n_pts.max(11) - 1) as f64)
         .collect();
+    // Keep the kinks of extruded profiles and regions.
+    for horizon in std::iter::once(&mdl.ground).chain(mdl.layers.iter().map(|l| &l.1)) {
+        if let HorizonSurface::Extruded { profile, .. } = horizon {
+            xs.extend(profile.iter().map(|p| p[0]));
+        }
+    }
+    xs.extend(
+        mdl.profile_regions
+            .iter()
+            .flat_map(|r| r.exterior.iter().map(|p| p[0])),
+    );
+    xs.retain(|&x| x >= mdl.x_min && x <= mdl.x_max);
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() < 1e-8);
+
     let zg: Vec<f64> = xs.iter().map(|&x| mdl.ground_z(x, y_sec)).collect();
     let top_chain: Vec<[f64; 2]> = xs.iter().zip(&zg).map(|(&x, &z)| [x, z]).collect();
     let mut external = vec![[mdl.x_min, mdl.z_min], [mdl.x_max, mdl.z_min]];
     external.extend(top_chain.iter().rev().cloned());
+
+    let zones = section_zones(&mdl, &xs, y_sec);
     let mut mat_bounds = Vec::new();
     let mut assignments = Vec::new();
-    let xm = 0.5 * (mdl.x_min + mdl.x_max);
-    for (idx, (mname, h)) in mdl.layers.iter().enumerate() {
-        let zh: Vec<f64> = xs.iter().map(|&x| h.z_at(x, y_sec)).collect();
+    for (idx, (material, top)) in zones.iter().enumerate() {
         if idx > 0 {
             mat_bounds.push(
                 xs.iter()
-                    .zip(&zh)
-                    .map(|(&x, &z)| vec![x, z])
+                    .zip(top)
+                    .map(|(&x, &z)| [x, z])
                     .collect::<Vec<_>>(),
             );
         }
-        let z_top = h.z_at(xm, y_sec);
-        let z_bot = if idx + 1 < mdl.layers.len() {
-            mdl.layers[idx + 1].1.z_at(xm, y_sec)
-        } else {
-            mdl.z_min
-        };
-        if z_top > z_bot + 1e-3 {
-            assignments.push(json!({
-                "point": [xm, 0.5 * (z_top + z_bot)],
-                "material": mname
-            }));
+        // Mark the zone where it is thickest.
+        let bottom = |i: usize| zones.get(idx + 1).map_or(mdl.z_min, |z| z.1[i]);
+        let thickest = (1..xs.len().saturating_sub(1))
+            .map(|i| (top[i] - bottom(i), i))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((thickness, i)) = thickest {
+            if thickness > 1e-3 {
+                assignments.push(json!({
+                    "point": [xs[i], top[i] - 0.5 * thickness],
+                    "material": material
+                }));
+            }
         }
     }
     let zw: Option<Vec<Vec<f64>>> = mdl.water_z(xs[0], y_sec).map(|_| {
@@ -375,6 +663,11 @@ pub fn build_2d_slp_dict(
             .map(|&x| vec![x, mdl.water_z(x, y_sec).unwrap_or(f64::NAN)])
             .collect()
     });
+    let (loads, support_types, supports) = section_loads_json(project, &mdl, y_sec);
+    let crack = project.tension_crack.as_ref().filter(|c| c.depth_m > 0.0);
+    let crack_line: Option<Vec<[f64; 2]>> =
+        crack.map(|c| top_chain.iter().map(|p| [p[0], p[1] - c.depth_m]).collect());
+
     let an = &project.analysis;
     let fdir = if ["auto", "right_to_left", "left_to_right"].contains(&an.sliding_mode.as_str()) {
         an.sliding_mode.clone()
@@ -414,10 +707,12 @@ pub fn build_2d_slp_dict(
             "external": external,
             "material_boundaries": mat_bounds,
             "assignments": assignments,
-            "water_table": zw
+            "water_table": zw,
+            "tension_crack": crack_line
         },
-        "loads": [],
-        "supports": [],
+        "loads": loads,
+        "support_types": support_types,
+        "supports": supports,
         "settings": {
             "general": {"failure_direction": fdir, "units": "metric"},
             "methods": {
@@ -428,16 +723,20 @@ pub fn build_2d_slp_dict(
                 "interslice_function": an.gle_interslice
             },
             "groundwater": {
-                "mode": if zw.is_some() { "water_table" } else if an.pore_mode == "ru" { "ru" } else { "none" },
+                "method": if zw.is_some() { "water_table" } else if an.pore_mode == "ru" { "ru" } else { "none" },
                 "gamma_w": an.gamma_w,
-                "ru": an.ru
+                "ru": an.ru,
+                "crack_water": crack.map_or(0.0, |c| c.water_fill_fraction)
             },
-            "seismic": {"kh": an.kh, "kv": an.kv},
-            "advanced": {"m_alpha_min": an.m_alpha_min}
+            "seismic": {"kh": an.kh, "kv": an.kv, "both_vertical": an.both_kv_signs},
+            "advanced": {
+                "m_alpha_min": an.m_alpha_min,
+                "min_depth": an.min_depth,
+                "check_admissibility": an.check_admissibility
+            }
         }
     }))
 }
-
 pub fn export_2d_slp_json(
     path: &std::path::Path,
     project: &Project3D,

@@ -12,6 +12,9 @@ fn hungr_1987_spherical_cap_matches_closed_form() {
     assert!((bishop - 2.3161).abs() < 0.02, "bishop = {bishop}");
     let ordinary = res.result_for("ordinary").expect("ordinary").fos;
     assert!((ordinary - 2.3161).abs() < 0.02, "ordinary = {ordinary}");
+    // The force-equilibrium root must be found, not lost to the iteration cap.
+    let janbu = res.result_for("janbu_simplified").expect("janbu").fos;
+    assert!((janbu - 2.3231).abs() < 0.001, "janbu = {janbu}");
 }
 
 #[test]

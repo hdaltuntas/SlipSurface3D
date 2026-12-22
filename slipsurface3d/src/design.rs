@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::loads::{LoadSet3D, PatchLoad3D, PointLoad3D, SupportType3D};
+use crate::loads::{LoadSet3D, PatchLoad3D, PointLoad3D};
 use crate::materials::Material3D;
 
 pub const FACTOR_FIELDS: [&str; 7] = [
@@ -180,24 +180,13 @@ pub fn apply_design_to_loads(loads: LoadSet3D, design: &DesignFactors) -> LoadSe
             ..pt.clone()
         })
         .collect();
-    let mut factored: Vec<SupportType3D> = Vec::new();
     let mut bolts = loads.bolts.clone();
     for bolt in bolts.iter_mut() {
-        let pos = factored
-            .iter()
-            .position(|s| s.name == bolt.support_type.name);
-        let idx = if let Some(i) = pos {
-            i
-        } else {
-            let mut st = bolt.support_type.clone();
-            st.tensile_kn /= ga;
-            st.plate_kn /= ga;
-            st.bond_strength_kn_m /= ga;
-            st.pile_shear_kn /= ga;
-            factored.push(st);
-            factored.len() - 1
-        };
-        bolt.support_type = factored[idx].clone();
+        let st = &mut bolt.support_type;
+        st.tensile_kn /= ga;
+        st.plate_kn /= ga;
+        st.bond_strength_kn_m /= ga;
+        st.pile_shear_kn /= ga;
     }
     LoadSet3D {
         patch_loads,

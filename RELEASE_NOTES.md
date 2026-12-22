@@ -1,5 +1,27 @@
 # Release Notes
 
+## Unreleased
+
+Results change for models that use any of the following; re-run them:
+
+- **Seepage pore mode:** the head solver stopped before solving when the higher head was at
+  `x_max`, giving no pore pressure. Saturated unit weight and ponded water now also apply.
+- **Ponded water** now pushes horizontally on the submerged ground, not only downwards.
+- **Cheng & Yip** azimuth rotation, **wedge** sliding direction (independent of plane order),
+  **mesh** slip surfaces (true triangles), point loads and bolts off the sliding mass (ignored),
+  design factors on supports sharing a name, borehole pinch-outs and borehole water levels,
+  fills placed in excavations, F3D/F2D (2D section includes supports and point loads), 2D import
+  of tension cracks and right-to-left distributed loads, DXF and dense-point terrain import.
+- **Reliability** no longer adds a random `kh` to static models.
+
+Other fixes:
+
+- Project files with an unreadable section, and references to unknown materials, are reported
+  instead of silently replaced; renaming or removing a material updates its references.
+- Undo covers every edit; stale results are cleared; Save no longer targets a previous file.
+- Long analyses run in the background; searches that find nothing admissible report it.
+- Multi-page PDF with Turkish and Greek characters; several crashes and hangs on zero inputs.
+
 ## 0.1.0 — Rust / egui port
 
 - Complete Rust port of the SlipSurfaceIQ-3D core:

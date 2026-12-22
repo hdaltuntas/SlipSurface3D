@@ -32,7 +32,7 @@ pub fn intercolumn_function_3d(kind: &str, xi: &[f64], start: f64, end: f64) -> 
 
 pub fn transverse_force_residual(cols: &ColumnGrid, n_eff: &[f64], fos: f64) -> f64 {
     let scale = cols.total_weight().max(1e-9);
-    let mut ft = 0.0;
+    let mut ft = cols.crack_water_force_t;
     for i in 0..cols.n() {
         let n_tot = n_eff[i] + cols.u[i] * cols.area_base[i];
         let qt_a = if cols.qt_active.len() == cols.n() {

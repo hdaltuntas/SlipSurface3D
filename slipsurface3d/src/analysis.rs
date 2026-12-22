@@ -137,7 +137,7 @@ fn run_for_kv(
     let mut warnings = Vec::new();
     if an.pore_mode == "grid" && !project.pore_grid.is_empty() {
         warnings.push(
-            "Pore-pressure grid used; outside the sample hull the nearest sample is used.".into(),
+            "Pore-pressure grid used: inverse-distance weighting of all samples, also outside the sample hull.".into(),
         );
     }
     let elapsed = t0.elapsed().as_secs_f64();

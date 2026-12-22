@@ -69,15 +69,17 @@ pub fn import_2d_value(
         date_created: String::new(),
         notes: comments.join("\n"),
     };
-    let mut mats: Vec<MaterialSpec3D> = data
-        .get("materials")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| serde_json::from_value(m.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut mats: Vec<MaterialSpec3D> = match data.get("materials").and_then(|x| x.as_array()) {
+        Some(arr) => arr
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                serde_json::from_value(m.clone())
+                    .map_err(|e| format!("Invalid material {}: {e}", i + 1))
+            })
+            .collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
     if mats.is_empty() {
         mats.push(MaterialSpec3D::default());
     }
@@ -125,7 +127,10 @@ pub fn import_2d_value(
             if let Some(p) = pt {
                 if p.len() >= 2 {
                     if let (Some(x), Some(z)) = (p[0].as_f64(), p[1].as_f64()) {
-                        assignments.push((x, z, mat));
+                        // An unassigned point keeps the default material.
+                        if !mat.is_empty() {
+                            assignments.push((x, z, mat));
+                        }
                     }
                 }
             }
@@ -368,14 +373,7 @@ pub fn import_2d_value(
                 .collect();
             let depth = pts
                 .iter()
-                .map(|p| {
-                    let gz = ground_prof
-                        .iter()
-                        .find(|q| (q[0] - p[0]).abs() < 1e-9)
-                        .map(|q| q[1])
-                        .unwrap_or(p[0]);
-                    (gz - p[1]).max(0.0)
-                })
+                .map(|p| (ground.z_at(p[0], 0.0) - p[1]).max(0.0))
                 .fold(0.0, f64::max);
             if depth > 0.0 {
                 Some(TensionCrack3D {

@@ -1,5 +1,8 @@
 //! Three-dimensional slip surface representations.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use super::terrain::HorizonSurface;
@@ -164,6 +167,163 @@ impl EllipsoidSurface {
     }
 }
 
+/// Slip surface given by a triangle mesh, or by a point cloud that is
+/// triangulated in plan. Where sheets overlap in plan, the lowest one is used.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshSurface {
+    pub vertices: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub faces: Option<Vec<[usize; 3]>>,
+    #[serde(default = "default_true")]
+    pub auto_orient: bool,
+    #[serde(skip)]
+    index: OnceLock<TriIndex>,
+}
+
+impl MeshSurface {
+    pub fn new(vertices: Vec<[f64; 3]>, faces: Option<Vec<[usize; 3]>>) -> Self {
+        Self {
+            vertices,
+            faces,
+            auto_orient: true,
+            index: OnceLock::new(),
+        }
+    }
+
+    /// `(z, dz/dx, dz/dy)` at a plan position covered by the mesh.
+    fn sample(&self, x: f64, y: f64) -> Option<(f64, f64, f64)> {
+        let index = self
+            .index
+            .get_or_init(|| TriIndex::build(&self.vertices, self.faces.as_deref()));
+        let mut best: Option<(f64, f64, f64)> = None;
+        for &k in index.candidates(x, y) {
+            let [a, b, c] = index.triangles[k].map(|i| self.vertices[i]);
+            let (ux, uy, uz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            let (vx, vy, vz) = (c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+            let det = ux * vy - vx * uy;
+            let l1 = ((x - a[0]) * vy - vx * (y - a[1])) / det;
+            let l2 = (ux * (y - a[1]) - (x - a[0]) * uy) / det;
+            if l1 < -1e-9 || l2 < -1e-9 || l1 + l2 > 1.0 + 1e-9 {
+                continue;
+            }
+            let z = a[2] + l1 * uz + l2 * vz;
+            if best.is_none_or(|(lowest, _, _)| z < lowest) {
+                best = Some((z, (uz * vy - vz * uy) / det, (ux * vz - vx * uz) / det));
+            }
+        }
+        best
+    }
+}
+
+/// Triangles bucketed on a regular plan grid for fast point location.
+#[derive(Clone, Debug)]
+struct TriIndex {
+    triangles: Vec<[usize; 3]>,
+    origin: [f64; 2],
+    cell: [f64; 2],
+    n: usize,
+    cells: Vec<Vec<usize>>,
+}
+
+impl TriIndex {
+    fn build(vertices: &[[f64; 3]], faces: Option<&[[usize; 3]]>) -> Self {
+        let mut triangles = match faces {
+            Some(f) => f.to_vec(),
+            None => triangulate_plan(vertices),
+        };
+        // Keep triangles with valid indices and a non-zero plan area.
+        triangles.retain(|t| {
+            if t.iter()
+                .any(|&i| i >= vertices.len() || vertices[i].iter().any(|v| !v.is_finite()))
+            {
+                return false;
+            }
+            let [a, b, c] = t.map(|i| vertices[i]);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() > 1e-12
+        });
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for t in &triangles {
+            for &i in t {
+                for d in 0..2 {
+                    lo[d] = lo[d].min(vertices[i][d]);
+                    hi[d] = hi[d].max(vertices[i][d]);
+                }
+            }
+        }
+        let n = ((triangles.len() as f64).sqrt().ceil() as usize).clamp(1, 256);
+        let cell = [0, 1].map(|d| ((hi[d] - lo[d]) / n as f64).max(1e-9));
+        let mut index = Self {
+            triangles,
+            origin: lo,
+            cell,
+            n,
+            cells: vec![Vec::new(); n * n],
+        };
+        for k in 0..index.triangles.len() {
+            let pts = index.triangles[k].map(|i| vertices[i]);
+            let span = |d: usize| {
+                let lo = pts.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min);
+                let hi = pts.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max);
+                (index.bucket(lo - 1e-9, d), index.bucket(hi + 1e-9, d))
+            };
+            let ((i0, i1), (j0, j1)) = (span(0), span(1));
+            for i in i0..=i1 {
+                for j in j0..=j1 {
+                    index.cells[i * n + j].push(k);
+                }
+            }
+        }
+        index
+    }
+
+    fn bucket(&self, v: f64, d: usize) -> usize {
+        (((v - self.origin[d]) / self.cell[d]).max(0.0) as usize).min(self.n - 1)
+    }
+
+    fn candidates(&self, x: f64, y: f64) -> &[usize] {
+        let inside = |v: f64, d: usize| {
+            v >= self.origin[d] - 1e-9 && v <= self.origin[d] + self.cell[d] * self.n as f64 + 1e-9
+        };
+        if self.triangles.is_empty() || !inside(x, 0) || !inside(y, 1) {
+            return &[];
+        }
+        &self.cells[self.bucket(x, 0) * self.n + self.bucket(y, 1)]
+    }
+}
+
+/// Delaunay triangulation in plan; coincident positions keep the lowest point.
+fn triangulate_plan(vertices: &[[f64; 3]]) -> Vec<[usize; 3]> {
+    let mut unique: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut ids: Vec<usize> = Vec::new();
+    for (i, v) in vertices.iter().enumerate() {
+        if v.iter().any(|c| !c.is_finite()) {
+            continue;
+        }
+        let key = ((v[0] * 1e6).round() as i64, (v[1] * 1e6).round() as i64);
+        match unique.get(&key) {
+            Some(&slot) if vertices[ids[slot]][2] > v[2] => ids[slot] = i,
+            Some(_) => {}
+            None => {
+                unique.insert(key, ids.len());
+                ids.push(i);
+            }
+        }
+    }
+    let points: Vec<delaunator::Point> = ids
+        .iter()
+        .map(|&i| delaunator::Point {
+            x: vertices[i][0],
+            y: vertices[i][1],
+        })
+        .collect();
+    delaunator::triangulate(&points)
+        .triangles
+        .chunks_exact(3)
+        .map(|t| [ids[t[0]], ids[t[1]], ids[t[2]]])
+        .collect()
+}
+
 /// Deserializable/dispatchable slip surface.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -198,13 +358,7 @@ pub enum SlipSurface {
         #[serde(default = "default_wedge_bounds")]
         bounds: [f64; 4],
     },
-    Mesh {
-        vertices: Vec<[f64; 3]>,
-        #[serde(default)]
-        faces: Option<Vec<[usize; 3]>>,
-        #[serde(default = "default_true")]
-        auto_orient: bool,
-    },
+    Mesh(MeshSurface),
 }
 
 fn default_true() -> bool {
@@ -297,32 +451,7 @@ impl SlipSurface {
                     .map(|p| p.z_at(x, y))
                     .fold(f64::NEG_INFINITY, f64::max)
             }
-            SlipSurface::Mesh { vertices, .. } => {
-                if vertices.is_empty() {
-                    return f64::NAN;
-                }
-                if vertices.len() == 1 {
-                    return vertices[0][2];
-                }
-                let mut num = 0.0;
-                let mut den = 0.0;
-                for p in vertices {
-                    let dx = x - p[0];
-                    let dy = y - p[1];
-                    let d2 = dx * dx + dy * dy;
-                    if d2 < 1e-16 {
-                        return p[2];
-                    }
-                    let w = 1.0 / d2;
-                    num += w * p[2];
-                    den += w;
-                }
-                if den > 0.0 {
-                    num / den
-                } else {
-                    f64::NAN
-                }
-            }
+            SlipSurface::Mesh(mesh) => mesh.sample(x, y).map_or(f64::NAN, |s| s.0),
         }
     }
 
@@ -369,6 +498,9 @@ impl SlipSurface {
                 }
                 g
             }
+            SlipSurface::Mesh(mesh) => mesh
+                .sample(x, y)
+                .map_or((f64::NAN, f64::NAN), |s| (s.1, s.2)),
             _ => {
                 let eps = 1e-5;
                 let zxp = self.z_at(x + eps, y);
@@ -389,14 +521,14 @@ impl SlipSurface {
             SlipSurface::MultiPlaneWedge { bounds, .. } => {
                 (bounds[0], bounds[1], bounds[2], bounds[3])
             }
-            SlipSurface::Mesh { vertices, .. } => {
+            SlipSurface::Mesh(mesh) => {
                 let (mut x0, mut x1, mut y0, mut y1) = (
                     f64::INFINITY,
                     f64::NEG_INFINITY,
                     f64::INFINITY,
                     f64::NEG_INFINITY,
                 );
-                for v in vertices {
+                for v in &mesh.vertices {
                     x0 = x0.min(v[0]);
                     x1 = x1.max(v[0]);
                     y0 = y0.min(v[1]);

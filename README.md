@@ -56,8 +56,8 @@ cargo run --release -p slipsurface3d-gui -- --check
 # Open a project directly
 cargo run --release -p slipsurface3d-gui -- model.slp3d.json
 
-# Core tests (closed-form and published benchmarks)
-cargo test --release -p slipsurface3d
+# Tests (closed-form and published benchmarks, regressions, GUI smoke test)
+cargo test --release --workspace
 
 # Print benchmark results from the core library
 cargo run --release -p slipsurface3d --example verify
@@ -106,10 +106,11 @@ The full benchmark and formula documentation is in [`docs/VERIFICATION_3D.md`](d
 - Scattered horizons use inverse-distance weighting rather than a thin-plate RBF.
 - The pore-pressure grid uses 3D inverse-distance/nearest interpolation rather than Delaunay
   linear interpolation.
-- DXF support is a compact ASCII 3DFACE reader/writer rather than the full `ezdxf` feature set.
+- DXF support is a compact ASCII reader (3DFACE, LINE, POINT, VERTEX) and 3DFACE writer rather
+  than the full `ezdxf` feature set.
 - The software 3D viewport replaces PyVista/VTK; some Qt dialogs are intentionally leaner.
-- The mesh slip surface uses heightfield interpolation; full multi-sheet triangle ray casting is
-  not yet implemented.
+- The mesh slip surface is a heightfield over its triangles (point clouds are triangulated in
+  plan); where sheets overlap the lowest one is used, without full triangle ray casting.
 
 The numerical core is a direct port; the engineering formulas and benchmark behaviour follow the
 original implementation.
@@ -134,4 +135,5 @@ The program is distributed in the hope that it will be useful, but **without any
 without even the implied warranty of merchantability or fitness for a particular purpose.
 
 Rust dependencies include `eframe`/`egui` (MIT/Apache-2.0), `serde`/`serde_json` (MIT/Apache-2.0),
-`rand`/`rand_distr` (MIT/Apache-2.0), `rayon` (MIT/Apache-2.0) and `rfd` (MIT).
+`rand`/`rand_distr` (MIT/Apache-2.0), `rayon` (MIT/Apache-2.0), `delaunator` (ISC) and `rfd`
+(MIT).

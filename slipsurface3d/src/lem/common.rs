@@ -35,6 +35,8 @@ impl LEMResult3D {
             converged: false,
             azimuth_deg,
             admissible: false,
+            lam: f64::NAN,
+            m_alpha_min: f64::NAN,
             message: message.to_string(),
             ..Default::default()
         }
@@ -296,6 +298,23 @@ fn brentq<F: Fn(f64) -> f64>(
         if fa.abs() < fb.abs() {
             std::mem::swap(&mut a, &mut b);
             std::mem::swap(&mut fa, &mut fb);
+        }
+    }
+    // Interpolation steps can stagnate; finish by bisection, which cannot.
+    for it in 0..100 {
+        let m = 0.5 * (a + b);
+        let fm = f(m);
+        if !fm.is_finite() {
+            return None;
+        }
+        if fm == 0.0 || (b - a).abs() < xtol {
+            return Some((m, maxiter + it));
+        }
+        if fa * fm < 0.0 {
+            b = m;
+        } else {
+            a = m;
+            fa = fm;
         }
     }
     None

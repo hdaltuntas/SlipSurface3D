@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::geometry::surfaces::{MeshData, SlipSurface};
+use crate::geometry::surfaces::{MeshData, MeshSurface, SlipSurface};
 use crate::geometry::terrain::{HorizonSurface, SlopeModel3D};
 
 fn triangles_of(mesh: &MeshData) -> Vec<[[f64; 3]; 3]> {
@@ -128,11 +128,10 @@ pub fn import_obj_slip_surface(path: &Path) -> Result<SlipSurface, String> {
             "OBJ file '{path:?}' contains fewer than 3 vertices."
         ));
     }
-    Ok(SlipSurface::Mesh {
-        vertices: verts,
-        faces: if faces.is_empty() { None } else { Some(faces) },
-        auto_orient: true,
-    })
+    Ok(SlipSurface::Mesh(MeshSurface::new(
+        verts,
+        if faces.is_empty() { None } else { Some(faces) },
+    )))
 }
 
 pub fn export_stl_mesh(
@@ -330,11 +329,7 @@ pub fn import_stl_slip_surface(path: &Path) -> Result<SlipSurface, String> {
                 }
                 faces.push(idx);
             }
-            return Ok(SlipSurface::Mesh {
-                vertices: verts,
-                faces: Some(faces),
-                auto_orient: true,
-            });
+            return Ok(SlipSurface::Mesh(MeshSurface::new(verts, Some(faces))));
         }
     }
     let text = String::from_utf8_lossy(&raw);
@@ -364,11 +359,7 @@ pub fn import_stl_slip_surface(path: &Path) -> Result<SlipSurface, String> {
     if verts.is_empty() {
         return Err(format!("STL file '{path:?}' contains no triangles."));
     }
-    Ok(SlipSurface::Mesh {
-        vertices: verts,
-        faces: Some(faces),
-        auto_orient: true,
-    })
+    Ok(SlipSurface::Mesh(MeshSurface::new(verts, Some(faces))))
 }
 
 fn points_to_horizon(pts: &[[f64; 3]], name: &str, max_rbf_pts: usize) -> HorizonSurface {
@@ -387,32 +378,33 @@ fn points_to_horizon(pts: &[[f64; 3]], name: &str, max_rbf_pts: usize) -> Horizo
     let ys: Vec<f64> = (0..ny)
         .map(|i| y0 + (y1 - y0) * i as f64 / (ny - 1) as f64)
         .collect();
-    let mut zsum = vec![vec![0.0; ny]; nx];
+    // Each point belongs to its nearest grid node.
+    let node = |v: f64, lo: f64, hi: f64, n: usize| {
+        (((v - lo) / (hi - lo).max(1e-12) * (n - 1) as f64).round() as usize).min(n - 1)
+    };
+    let mut sum = vec![vec![[0.0; 3]; ny]; nx];
     let mut cnt = vec![vec![0usize; ny]; nx];
     for p in pts {
-        let ix = xs
-            .partition_point(|&x| x < p[0])
-            .saturating_sub(1)
-            .min(nx - 1);
-        let iy = ys
-            .partition_point(|&y| y < p[1])
-            .saturating_sub(1)
-            .min(ny - 1);
-        zsum[ix][iy] += p[2];
+        let ix = node(p[0], x0, x1, nx);
+        let iy = node(p[1], y0, y1, ny);
+        for d in 0..3 {
+            sum[ix][iy][d] += p[d];
+        }
         cnt[ix][iy] += 1;
     }
     let populated = cnt.iter().flatten().filter(|&&c| c > 0).count();
     if populated == nx * ny {
         let z: Vec<Vec<f64>> = (0..nx)
-            .map(|i| (0..ny).map(|j| zsum[i][j] / cnt[i][j] as f64).collect())
+            .map(|i| (0..ny).map(|j| sum[i][j][2] / cnt[i][j] as f64).collect())
             .collect();
         return HorizonSurface::from_grid(xs, ys, z, name);
     }
+    // Sparse data: keep the mean position of each bin, not the node position.
     let mut sub = Vec::new();
     for i in 0..nx {
         for j in 0..ny {
             if cnt[i][j] > 0 {
-                sub.push([xs[i], ys[j], zsum[i][j] / cnt[i][j] as f64]);
+                sub.push(sum[i][j].map(|v| v / cnt[i][j] as f64));
             }
         }
     }
@@ -632,11 +624,10 @@ pub fn import_xyz_csv_horizon(path: &Path, name: &str) -> Result<HorizonSurface,
 }
 
 pub fn import_xyz_csv_slip_surface(path: &Path) -> Result<SlipSurface, String> {
-    Ok(SlipSurface::Mesh {
-        vertices: import_xyz_csv_vertices(path)?,
-        faces: None,
-        auto_orient: true,
-    })
+    Ok(SlipSurface::Mesh(MeshSurface::new(
+        import_xyz_csv_vertices(path)?,
+        None,
+    )))
 }
 
 pub fn import_horizon_file(path: &Path, name: Option<&str>) -> Result<HorizonSurface, String> {
@@ -657,10 +648,11 @@ pub fn import_horizon_file(path: &Path, name: Option<&str>) -> Result<HorizonSur
         "stl" => import_stl_horizon(path, &label),
         "asc" => import_esri_ascii_dem(path, &label),
         "csv" | "xyz" | "txt" => import_xyz_csv_horizon(path, &label),
-        "dxf" => {
-            let pts = import_dxf_3d_vertices(path, None)?;
-            Ok(HorizonSurface::from_scattered(pts, label))
-        }
+        "dxf" => Ok(points_to_horizon(
+            &import_dxf_3d_vertices(path, None)?,
+            &label,
+            800,
+        )),
         ext => Err(format!("Unsupported surface file type '{ext}'.")),
     }
 }
@@ -707,48 +699,70 @@ pub fn export_dxf_3d(
     std::fs::write(path, out).map_err(|e| e.to_string())
 }
 
+/// Unique 3D points of the 3DFACE, LINE, POINT and VERTEX entities.
+///
+/// Without an explicit `layer`, a file holding our `GROUND_3D` export layer
+/// yields that layer only, so water and slip meshes do not mix into terrain.
 pub fn import_dxf_3d_vertices(path: &Path, layer: Option<&str>) -> Result<Vec<[f64; 3]>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let lines: Vec<&str> = text.lines().collect();
-    let mut pts = Vec::new();
-    let mut current_layer: Option<String> = None;
+    let groups: Vec<(i32, &str)> = lines
+        .chunks_exact(2)
+        .map(|c| (c[0].trim().parse().unwrap_or(-1), c[1].trim()))
+        .collect();
+
+    let mut found: Vec<(&str, [f64; 3])> = Vec::new();
     let mut i = 0usize;
-    while i + 1 < lines.len() {
-        let code = lines[i].trim().parse::<i32>().unwrap_or(-1);
-        let value = lines[i + 1].trim();
-        if code == 8 {
-            current_layer = Some(value.to_string());
-        }
-        if let Some(l) = layer {
-            if current_layer.as_deref() != Some(l) {
-                i += 2;
-                continue;
-            }
-        }
-        if code >= 10 && code <= 13 {
-            let _ = value.parse::<f64>();
-        }
-        if code >= 10 && code <= 13 {
-            // X coordinate preceded this block; collect the following 20/30 on adjacent pairs.
-            let mut coord = [f64::NAN; 3];
-            coord[0] = value.parse::<f64>().unwrap_or(f64::NAN);
-            let mut j = i + 2;
-            while j + 1 < lines.len() && j < i + 8 {
-                let c2 = lines[j].trim().parse::<i32>().unwrap_or(-1);
-                let v2 = lines[j + 1].trim();
-                if c2 == 20 && coord[1].is_nan() {
-                    coord[1] = v2.parse::<f64>().unwrap_or(f64::NAN);
-                } else if c2 == 30 && coord[2].is_nan() {
-                    coord[2] = v2.parse::<f64>().unwrap_or(f64::NAN);
+    while i < groups.len() {
+        let (code, kind) = groups[i];
+        i += 1;
+        let corners = match (code, kind) {
+            (0, "3DFACE") => 4,
+            (0, "LINE") => 2,
+            (0, "POINT") | (0, "VERTEX") => 1,
+            _ => continue,
+        };
+        let mut name = "";
+        let mut flags = 0i32;
+        let mut xyz = [[f64::NAN; 3]; 4];
+        while i < groups.len() && groups[i].0 != 0 {
+            let (code, value) = groups[i];
+            i += 1;
+            match code {
+                8 => name = value,
+                70 => flags = value.parse().unwrap_or(0),
+                10..=13 | 20..=23 | 30..=33 => {
+                    let corner = (code % 10) as usize;
+                    let axis = (code / 10 - 1) as usize;
+                    xyz[corner][axis] = value.parse().unwrap_or(f64::NAN);
                 }
-                j += 2;
-            }
-            if coord.iter().all(|v| v.is_finite()) {
-                pts.push(coord);
+                _ => {}
             }
         }
-        i += 2;
+        // Polyface face records (flag 128 without 64) carry no coordinates.
+        if kind == "VERTEX" && flags & 192 == 128 {
+            continue;
+        }
+        for p in xyz.iter().take(corners) {
+            if p.iter().all(|v| v.is_finite()) {
+                found.push((name, *p));
+            }
+        }
     }
+
+    let wanted = layer.or_else(|| {
+        found
+            .iter()
+            .any(|(name, _)| *name == "GROUND_3D")
+            .then_some("GROUND_3D")
+    });
+    let mut seen = std::collections::HashSet::new();
+    let pts: Vec<[f64; 3]> = found
+        .into_iter()
+        .filter(|(name, _)| wanted.is_none_or(|w| *name == w))
+        .map(|(_, p)| p)
+        .filter(|p| seen.insert(p.map(|v| (v * 1e6).round() as i64)))
+        .collect();
     if pts.len() < 3 {
         return Err(format!(
             "DXF file '{path:?}' contains fewer than 3 3D points."

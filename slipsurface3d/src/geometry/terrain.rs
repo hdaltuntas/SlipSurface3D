@@ -290,6 +290,41 @@ fn default_bh_name() -> String {
     "BH-1".to_string()
 }
 
+/// Materials from top to bottom, consistent with the order seen in every log.
+/// Contradicting logs (repeated layers) fall back to order of first appearance.
+fn stratigraphic_order(boreholes: &[BoreholeLog]) -> Vec<String> {
+    let mut remaining: Vec<&str> = Vec::new();
+    let mut above: Vec<(&str, &str)> = Vec::new();
+    for bh in boreholes {
+        let mut layers: Vec<&BoreholeLayer> = bh.layers.iter().collect();
+        layers.sort_by(|a, b| b.z_top.total_cmp(&a.z_top));
+        for lay in &layers {
+            if !remaining.contains(&lay.material.as_str()) {
+                remaining.push(&lay.material);
+            }
+        }
+        above.extend(
+            layers
+                .windows(2)
+                .filter(|w| w[0].material != w[1].material)
+                .map(|w| (w[0].material.as_str(), w[1].material.as_str())),
+        );
+    }
+    let mut ordered = Vec::new();
+    while !remaining.is_empty() {
+        let next = remaining
+            .iter()
+            .position(|m| {
+                !above
+                    .iter()
+                    .any(|(a, b)| b == m && a != m && remaining.contains(a))
+            })
+            .unwrap_or(0);
+        ordered.push(remaining.remove(next).to_string());
+    }
+    ordered
+}
+
 /// Interpolate ground, internal horizons, water table, and z_min from boreholes.
 pub fn horizons_from_boreholes(
     boreholes: &[BoreholeLog],
@@ -305,14 +340,7 @@ pub fn horizons_from_boreholes(
     let collar_pts: Vec<[f64; 3]> = boreholes.iter().map(|b| [b.x, b.y, b.collar_z]).collect();
     let ground = HorizonSurface::from_scattered(collar_pts.clone(), "Ground Surface");
 
-    let mut ordered: Vec<String> = Vec::new();
-    for bh in boreholes {
-        for lay in &bh.layers {
-            if !ordered.contains(&lay.material) {
-                ordered.push(lay.material.clone());
-            }
-        }
-    }
+    let ordered = stratigraphic_order(boreholes);
     let mut z_min = collar_pts
         .iter()
         .map(|p| p[2])
@@ -334,10 +362,19 @@ pub fn horizons_from_boreholes(
         for bh in boreholes {
             for lay in &bh.layers {
                 z_min = z_min.min(lay.z_bottom);
-                if &lay.material == mat {
-                    pts.push([bh.x, bh.y, lay.z_top]);
-                    break;
-                }
+            }
+            let logged = bh.layers.iter().find(|l| &l.material == mat);
+            // A layer missing above deeper ones pinches out: it has zero
+            // thickness on top of the next material below.
+            let z_top = logged.map(|l| l.z_top).or_else(|| {
+                bh.layers
+                    .iter()
+                    .filter(|l| ordered[idx + 1..].contains(&l.material))
+                    .map(|l| l.z_top)
+                    .reduce(f64::max)
+            });
+            if let Some(z) = z_top {
+                pts.push([bh.x, bh.y, z]);
             }
         }
         if !pts.is_empty() {
@@ -593,17 +630,7 @@ impl SlopeModel3D {
                     }
                 }
             }
-            for (mat, base) in &self.fill_layers {
-                let idx = idx_of(mat);
-                for i in 0..x.len() {
-                    if z[i] > base.z_at(x[i], y[i]) + 1e-9 {
-                        out[i] = idx;
-                    }
-                }
-            }
-            return out;
-        }
-        if let Some((first, _)) = self.layers.first() {
+        } else if let Some((first, _)) = self.layers.first() {
             out.fill(idx_of(first));
             for (mat, horizon) in self.layers.iter().skip(1) {
                 let idx = idx_of(mat);
@@ -611,6 +638,15 @@ impl SlopeModel3D {
                     if z[i] <= horizon.z_at(x[i], y[i]) + 1e-9 {
                         out[i] = idx;
                     }
+                }
+            }
+        }
+        // Everything above the ground that preceded a fill belongs to that fill.
+        for (mat, base) in &self.fill_layers {
+            let idx = idx_of(mat);
+            for i in 0..x.len() {
+                if z[i] > base.z_at(x[i], y[i]) + 1e-9 {
+                    out[i] = idx;
                 }
             }
         }
@@ -646,6 +682,15 @@ impl SlopeModel3D {
                 let z_top = horizon.z_at(x_col[i], y_col[i]);
                 for k in 0..n_sub {
                     if z_samples[i][k] <= z_top + 1e-9 {
+                        row[k] = idx;
+                    }
+                }
+            }
+            for (mat, base) in &self.fill_layers {
+                let idx = idx_of(mat);
+                let z_base = base.z_at(x_col[i], y_col[i]);
+                for k in 0..n_sub {
+                    if z_samples[i][k] > z_base + 1e-9 {
                         row[k] = idx;
                     }
                 }

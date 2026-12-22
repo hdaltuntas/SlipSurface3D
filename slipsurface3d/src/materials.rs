@@ -343,7 +343,9 @@ impl Material3D {
                     .windows(2)
                     .map(|w| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]))
                     .collect();
-                for i in 0..n {
+                // `Project3D::validate` rejects tables with fewer than two points.
+                let rows = if slopes.is_empty() { 0 } else { n };
+                for i in 0..rows {
                     let sn = sigma_n[i].max(0.0);
                     let mut seg = 0usize;
                     while seg + 1 < pts.len() && pts[seg + 1][0] <= sn {

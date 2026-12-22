@@ -110,8 +110,9 @@ fn parameter_bounds(
 
     let mut xc_lo = model.x_min + 0.10 * span_x;
     let mut xc_hi = model.x_max - 0.10 * span_x;
+    let ordered = |a: f64, b: f64| (a.min(b), a.max(b));
     let (mut yc_lo, mut yc_hi) = if let Some((a, b)) = settings.y_center_range {
-        (a, b)
+        ordered(a, b)
     } else {
         let mut lo = model.y_min + 0.20 * span_y;
         let mut hi = model.y_max - 0.20 * span_y;
@@ -121,9 +122,15 @@ fn parameter_bounds(
         }
         (lo, hi)
     };
-    if let Some((lx0, lx1, ly0, ly1)) = settings.search_limits {
+    if let Some((ax, bx, ay, by)) = settings.search_limits {
+        let ((lx0, lx1), (ly0, ly1)) = (ordered(ax, bx), ordered(ay, by));
         xc_lo = xc_lo.max(lx0);
         xc_hi = xc_hi.min(lx1);
+        if xc_hi < xc_lo {
+            let c = (0.5 * (lx0 + lx1)).clamp(model.x_min, model.x_max);
+            xc_lo = c;
+            xc_hi = c;
+        }
         if settings.y_center_range.is_none() {
             yc_lo = yc_lo.max(ly0);
             yc_hi = yc_hi.min(ly1);
@@ -146,7 +153,7 @@ fn parameter_bounds(
         );
     }
     let (ry_lo, ry_hi) = if let Some((a, b)) = settings.ry_bounds {
-        (a, b)
+        ordered(a, b)
     } else {
         let lo = (0.25 * span_y).min(0.5 * h_slope).max(1.5);
         (lo, (lo + 1.0).max(1.5 * span_y))
@@ -651,9 +658,23 @@ pub fn search_critical_surface_3d(
             fine_vecs.push(nests[idx].clone());
         }
     }
-    let (fine_fits, found) = eval_many(&fine_vecs, true);
+    let (mut fine_fits, found) = eval_many(&fine_vecs, true);
     eval_count.set(eval_count.get() + fine_vecs.len());
     trials.extend(found);
+    // If none of the best survives the fine grid, try the remaining nests.
+    if fine_fits.iter().all(|&f| f >= PENALTY_FOS) {
+        let rest: Vec<Vec<f64>> = order
+            .iter()
+            .skip(4)
+            .filter(|&&i| fit[i] < PENALTY_FOS)
+            .map(|&i| nests[i].clone())
+            .collect();
+        let (fits, found) = eval_many(&rest, true);
+        eval_count.set(eval_count.get() + rest.len());
+        trials.extend(found);
+        fine_vecs.extend(rest);
+        fine_fits.extend(fits);
+    }
     let mut fine_best_i = 0usize;
     for (i, &f) in fine_fits.iter().enumerate() {
         if f < fine_fits[fine_best_i] {
@@ -733,6 +754,16 @@ pub fn search_critical_surface_3d(
                     .collect();
             }
         }
+    }
+
+    if fine_best_fos >= PENALTY_FOS {
+        return Err(if cancelled {
+            "Search stopped before an admissible slip surface was found.".into()
+        } else {
+            "The search found no admissible slip surface. Relax the search limits or the \
+             admissibility check, or increase the effort."
+                .into()
+        });
     }
 
     let mut crit_surface = decode_surface(

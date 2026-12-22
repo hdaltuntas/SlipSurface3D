@@ -5,16 +5,6 @@ use crate::geometry::terrain::SlopeModel3D;
 use crate::lem::column_grid::{ColumnDiscretizationError, ColumnGrid, ColumnOptions, SupportHit3D};
 use crate::materials::Material3D;
 
-pub struct LoadAccum {
-    pub fx_a: Vec<f64>,
-    pub fy_a: Vec<f64>,
-    pub qs_a: Vec<f64>,
-    pub qt_a: Vec<f64>,
-    pub qz_a: Vec<f64>,
-    pub ms_a: Vec<f64>,
-    pub surcharge_qz_down: Vec<f64>,
-}
-
 pub fn clip_to_weak_layers(model: &SlopeModel3D, surface: &SlipSurface) -> SlipSurface {
     if model.weak_layers.is_empty() || matches!(surface, SlipSurface::WeakLayerClipped { .. }) {
         return surface.clone();
@@ -265,90 +255,6 @@ fn apply_tension_crack(
     Ok((force, acts))
 }
 
-pub fn accumulate_surface_loads(
-    x: &[f64],
-    y: &[f64],
-    zt: &[f64],
-    s: &[f64],
-    d_a: &[f64],
-    _dx: f64,
-    _dy: f64,
-    sx: f64,
-    sy: f64,
-    tx: f64,
-    ty: f64,
-    sc: f64,
-    zc: f64,
-    opts: &ColumnOptions,
-) -> LoadAccum {
-    let n = x.len();
-    let mut acc = LoadAccum {
-        fx_a: vec![0.0; n],
-        fy_a: vec![0.0; n],
-        qs_a: vec![0.0; n],
-        qt_a: vec![0.0; n],
-        qz_a: vec![0.0; n],
-        ms_a: vec![0.0; n],
-        surcharge_qz_down: vec![0.0; n],
-    };
-    let Some(loads) = opts.loads.as_ref() else {
-        return acc;
-    };
-    for pl in &loads.patch_loads {
-        let mut any = false;
-        let mut q = vec![0.0; n];
-        for i in 0..n {
-            q[i] = pl.pressure_at(x[i], y[i]);
-            any |= q[i] != 0.0;
-        }
-        if !any {
-            continue;
-        }
-        let u = pl.unit_direction_xyz();
-        for i in 0..n {
-            let f_mag = q[i] * d_a[i];
-            let fx = f_mag * u[0];
-            let fy = f_mag * u[1];
-            let fs = fx * sx + fy * sy;
-            let ft = fx * tx + fy * ty;
-            let fz = f_mag * u[2];
-            acc.fx_a[i] += fx;
-            acc.fy_a[i] += fy;
-            acc.qs_a[i] += fs;
-            acc.qt_a[i] += ft;
-            acc.qz_a[i] += fz;
-            acc.ms_a[i] += (s[i] - sc) * fz - (zt[i] - zc) * fs;
-            acc.surcharge_qz_down[i] += (-fz / d_a[i]).max(0.0);
-        }
-    }
-    for ptl in &loads.point_loads {
-        if n == 0 {
-            continue;
-        }
-        let mut best = 0usize;
-        let mut best_d2 = f64::INFINITY;
-        for i in 0..n {
-            let d2 = (x[i] - ptl.x).powi(2) + (y[i] - ptl.y).powi(2);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best = i;
-            }
-        }
-        let fxyz = ptl.force_xyz();
-        let fs = fxyz[0] * sx + fxyz[1] * sy;
-        let ft = fxyz[0] * tx + fxyz[1] * ty;
-        let fz = fxyz[2];
-        let sp = ptl.x * sx + ptl.y * sy;
-        acc.fx_a[best] += fxyz[0];
-        acc.fy_a[best] += fxyz[1];
-        acc.qs_a[best] += fs;
-        acc.qt_a[best] += ft;
-        acc.qz_a[best] += fz;
-        acc.ms_a[best] += (sp - sc) * fz - (ptl.z - zc) * fs;
-    }
-    acc
-}
-
 fn compute_basal_pore_pressure(
     model: &SlopeModel3D,
     materials: &[Material3D],
@@ -419,87 +325,6 @@ fn compute_basal_pore_pressure(
         }
     }
     u_base
-}
-
-fn intersect_bolts(
-    surface: &SlipSurface,
-    x: &[f64],
-    y: &[f64],
-    cos_as: &[f64],
-    sin_as: &[f64],
-    sx: f64,
-    sy: f64,
-    tx: f64,
-    ty: f64,
-    sc: f64,
-    zc: f64,
-    opts: &ColumnOptions,
-    acc: &mut LoadAccum,
-    qs_p: &mut [f64],
-    qt_p: &mut [f64],
-    qz_p: &mut [f64],
-    ms_p: &mut [f64],
-    fx_p: &mut [f64],
-    fy_p: &mut [f64],
-) -> Vec<SupportHit3D> {
-    let mut hits = Vec::new();
-    let Some(loads) = opts.loads.as_ref() else {
-        return hits;
-    };
-    for bolt in &loads.bolts {
-        let Some((hit_xyz, f_raw, cap)) = bolt.intersect_surface(surface, 65) else {
-            continue;
-        };
-        if x.is_empty() {
-            continue;
-        }
-        let mut k_col = 0usize;
-        let mut best = f64::INFINITY;
-        for i in 0..x.len() {
-            let d2 = (x[i] - hit_xyz[0]).powi(2) + (y[i] - hit_xyz[1]).powi(2);
-            if d2 < best {
-                best = d2;
-                k_col = i;
-            }
-        }
-        let f_xyz = if bolt.support_type.kind == "micropile" {
-            let ca = cos_as[k_col];
-            let sa = sin_as[k_col];
-            [-ca * sx * cap, -ca * sy * cap, sa * cap]
-        } else {
-            f_raw
-        };
-        let fs = f_xyz[0] * sx + f_xyz[1] * sy;
-        let ft = f_xyz[0] * tx + f_xyz[1] * ty;
-        let fz = f_xyz[2];
-        let s_hit = hit_xyz[0] * sx + hit_xyz[1] * sy;
-        let mom = (s_hit - sc) * fz - (hit_xyz[2] - zc) * fs;
-        if bolt.support_type.application == "passive" {
-            fx_p[k_col] += f_xyz[0];
-            fy_p[k_col] += f_xyz[1];
-            qs_p[k_col] += fs;
-            qt_p[k_col] += ft;
-            qz_p[k_col] += fz;
-            ms_p[k_col] += mom;
-        } else {
-            acc.fx_a[k_col] += f_xyz[0];
-            acc.fy_a[k_col] += f_xyz[1];
-            acc.qs_a[k_col] += fs;
-            acc.qt_a[k_col] += ft;
-            acc.qz_a[k_col] += fz;
-            acc.ms_a[k_col] += mom;
-        }
-        hits.push(SupportHit3D {
-            label: bolt.label.clone(),
-            hit_xyz,
-            force_xyz_kn: f_xyz,
-            capacity_kn: cap,
-            application: bolt.support_type.application.clone(),
-            kind: bolt.support_type.kind.clone(),
-            col_idx: k_col,
-        });
-    }
-    hits
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -659,11 +484,15 @@ pub fn discretize_columns(
         if planes.len() >= 2 {
             let n1 = planes[0].upward_normal();
             let n2 = planes[1].upward_normal();
-            let line = [
+            let mut line = [
                 n1[1] * n2[2] - n1[2] * n2[1],
                 n1[2] * n2[0] - n1[0] * n2[2],
                 n1[0] * n2[1] - n1[1] * n2[0],
             ];
+            // The mass slides down the line of intersection, whatever the plane order.
+            if line[2] > 0.0 {
+                line = [-line[0], -line[1], -line[2]];
+            }
             if (line[0].powi(2) + line[1].powi(2)).sqrt() < 1e-9 {
                 planes[0].dip_dir_deg.rem_euclid(360.0)
             } else {
@@ -695,7 +524,6 @@ pub fn discretize_columns(
     };
     let psi = az_deg.to_radians();
     let (sx, sy) = (psi.cos(), psi.sin());
-    let (tx, ty) = (-sy, sx);
     let s_grid: Vec<Vec<f64>> = (0..nx)
         .map(|i| (0..ny).map(|j| xx[i][j] * sx + yy[i][j] * sy).collect())
         .collect();
@@ -762,45 +590,16 @@ pub fn discretize_columns(
         }
     }
 
-    let mut s = vec![0.0; n_cols];
-    let mut t = vec![0.0; n_cols];
-    let mut tan_as = vec![0.0; n_cols];
-    let mut tan_at = vec![0.0; n_cols];
-    let mut alpha_s = vec![0.0; n_cols];
-    let mut sin_as = vec![0.0; n_cols];
-    let mut cos_as = vec![0.0; n_cols];
     let mut jac = vec![0.0; n_cols];
     let mut area_base = vec![0.0; n_cols];
-    let mut ns = vec![0.0; n_cols];
-    let mut nt = vec![0.0; n_cols];
     let mut nz = vec![0.0; n_cols];
     let mut normal_xyz = vec![[0.0; 3]; n_cols];
     for i in 0..n_cols {
-        s[i] = col_x[i] * sx + col_y[i] * sy;
-        t[i] = col_x[i] * tx + col_y[i] * ty;
-        tan_as[i] = -(col_dzdx[i] * sx + col_dzdy[i] * sy);
-        tan_at[i] = -(col_dzdx[i] * tx + col_dzdy[i] * ty);
-        alpha_s[i] = tan_as[i].atan();
-        sin_as[i] = alpha_s[i].sin();
-        cos_as[i] = alpha_s[i].cos();
-        jac[i] = (1.0 + tan_as[i] * tan_as[i] + tan_at[i] * tan_at[i]).sqrt();
+        jac[i] = (1.0 + col_dzdx[i] * col_dzdx[i] + col_dzdy[i] * col_dzdy[i]).sqrt();
         area_base[i] = col_da[i] * jac[i];
-        ns[i] = tan_as[i] / jac[i];
-        nt[i] = tan_at[i] / jac[i];
         nz[i] = 1.0 / jac[i];
         normal_xyz[i] = [-col_dzdx[i] / jac[i], -col_dzdy[i] / jac[i], nz[i]];
     }
-    let (sc, zc) = if let Some((c, z)) = surface.rotation_center_sz(az_deg) {
-        (c, z)
-    } else {
-        let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
-        let s_max = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let z_max = col_zt.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        (
-            0.5 * (s_min + s_max),
-            z_max + 0.6 * (s_max - s_min).max(1.0),
-        )
-    };
 
     // Vertical sub-sampling.
     let n_sub = opts.n_sub.max(4);
@@ -884,7 +683,7 @@ pub fn discretize_columns(
         }
         submerged = Some(sub);
         level_top = Some(top);
-    } else if opts.pore_mode == "grid" {
+    } else if matches!(opts.pore_mode.as_str(), "grid" | "seepage") {
         if let Some(f) = &opts.pore_pressure_fn {
             let mut sub = vec![vec![false; n_sub]; n_cols];
             let mut h_pond = vec![0.0; n_cols];
@@ -964,15 +763,20 @@ pub fn discretize_columns(
         }
     }
 
-    let mut acc = accumulate_surface_loads(
-        &col_x, &col_y, &col_zt, &s, &col_da, dx, dy, sx, sy, tx, ty, sc, zc, opts,
-    );
-    let mut qs_p = vec![0.0; n_cols];
-    let mut qt_p = vec![0.0; n_cols];
-    let mut qz_p = vec![0.0; n_cols];
-    let mut ms_p = vec![0.0; n_cols];
-    let mut fx_p = vec![0.0; n_cols];
-    let mut fy_p = vec![0.0; n_cols];
+    // Vertical surcharge pressure from patch loads (drives excess pore pressure).
+    let surcharge: Vec<f64> = (0..n_cols)
+        .map(|i| {
+            opts.loads.as_ref().map_or(0.0, |loads| {
+                loads
+                    .patch_loads
+                    .iter()
+                    .map(|pl| {
+                        (-pl.pressure_at(col_x[i], col_y[i]) * pl.unit_direction_xyz()[2]).max(0.0)
+                    })
+                    .sum()
+            })
+        })
+        .collect();
 
     let u_base = compute_basal_pore_pressure(
         model,
@@ -991,26 +795,24 @@ pub fn discretize_columns(
     let mut sigma_v_eff = vec![0.0; n_cols];
     let mut u = vec![0.0; n_cols];
     for i in 0..n_cols {
-        u_excess[i] = bbar_arr[mat_idx[i]] * (dsig_exc[i] + acc.surcharge_qz_down[i]);
+        u_excess[i] = bbar_arr[mat_idx[i]] * (dsig_exc[i] + surcharge[i]);
         u_raw[i] = u_base[i] + u_excess[i];
-        sigma_v_eff[i] = (w[i] / col_da[i] + acc.surcharge_qz_down[i] - u_raw[i]).max(0.0);
+        sigma_v_eff[i] = (w[i] / col_da[i] + surcharge[i] - u_raw[i]).max(0.0);
         u[i] = if total_stress[mat_idx[i]] {
             0.0
         } else {
             u_raw[i]
         };
     }
-    let mut crack_moment = 0.0;
-    for (f_c, z_act) in &crack_z_act {
-        crack_moment += (zc - z_act) * f_c;
+
+    // Column occupying each grid cell, to resolve point actions.
+    let mut cell_col = vec![None; nx * ny];
+    for k in 0..n_cols {
+        cell_col[col_ix[k] * ny + col_iy[k]] = Some(k);
     }
 
-    let support_hits = intersect_bolts(
-        &surface, &col_x, &col_y, &cos_as, &sin_as, sx, sy, tx, ty, sc, zc, opts, &mut acc,
-        &mut qs_p, &mut qt_p, &mut qz_p, &mut ms_p, &mut fx_p, &mut fy_p,
-    );
-
-    Ok(ColumnGrid {
+    let zero = vec![0.0; n_cols];
+    let mut grid = ColumnGrid {
         ix: col_ix,
         iy: col_iy,
         nx_grid: nx,
@@ -1026,20 +828,20 @@ pub fn discretize_columns(
         d_a: col_da,
         area_base,
         azimuth_deg: az_deg,
-        s,
-        t,
-        sc,
-        zc,
+        s: zero.clone(),
+        t: zero.clone(),
+        sc: 0.0,
+        zc: 0.0,
         dz_dx: col_dzdx,
         dz_dy: col_dzdy,
-        tan_alpha_s: tan_as,
-        tan_alpha_t: tan_at,
-        alpha_s,
-        sin_alpha_s: sin_as,
-        cos_alpha_s: cos_as,
+        tan_alpha_s: zero.clone(),
+        tan_alpha_t: zero.clone(),
+        alpha_s: zero.clone(),
+        sin_alpha_s: zero.clone(),
+        cos_alpha_s: zero.clone(),
         jacobian: jac,
-        ns,
-        nt,
+        ns: zero.clone(),
+        nt: zero.clone(),
         nz,
         normal_xyz,
         w,
@@ -1052,20 +854,101 @@ pub fn discretize_columns(
         surface,
         kh: opts.kh,
         kv: opts.kv,
-        qs_active: acc.qs_a,
-        qt_active: acc.qt_a,
-        qz_active: acc.qz_a,
-        ms_active: acc.ms_a,
-        qs_passive: qs_p,
-        qt_passive: qt_p,
-        qz_passive: qz_p,
-        ms_passive: ms_p,
-        fx_active: acc.fx_a,
-        fy_active: acc.fy_a,
-        fx_passive: fx_p,
-        fy_passive: fy_p,
-        crack_water_force_s: crack_force_s,
-        crack_water_moment: crack_moment,
-        support_hits,
-    })
+        qs_active: zero.clone(),
+        qt_active: zero.clone(),
+        qz_active: zero.clone(),
+        ms_active: zero.clone(),
+        qs_passive: zero.clone(),
+        qt_passive: zero.clone(),
+        qz_passive: zero.clone(),
+        ms_passive: zero.clone(),
+        fx_active: zero.clone(),
+        fy_active: zero.clone(),
+        fx_passive: zero.clone(),
+        fy_passive: zero.clone(),
+        mx_active: zero.clone(),
+        my_active: zero.clone(),
+        mx_passive: zero.clone(),
+        my_passive: zero,
+        crack_water_xy: [crack_force_s * sx, crack_force_s * sy],
+        crack_water_z_xy: [0.0; 2],
+        crack_water_force_s: 0.0,
+        crack_water_force_t: 0.0,
+        crack_water_moment: 0.0,
+        support_hits: Vec::new(),
+    };
+    for (f_c, z_act) in &crack_z_act {
+        grid.crack_water_z_xy[0] += f_c * z_act * sx;
+        grid.crack_water_z_xy[1] += f_c * z_act * sy;
+    }
+
+    // Ponded water also pushes horizontally, into the ground surface.
+    for i in 0..n_cols {
+        if w_pond[i] <= 0.0 {
+            continue;
+        }
+        let (x, y, zt) = (grid.x[i], grid.y[i], grid.z_top[i]);
+        let gx = (model.ground_z(x + 0.5 * dx, y) - model.ground_z(x - 0.5 * dx, y)) / dx;
+        let gy = (model.ground_z(x, y + 0.5 * dy) - model.ground_z(x, y - 0.5 * dy)) / dy;
+        grid.add_force(i, false, [x, y, zt], [w_pond[i] * gx, w_pond[i] * gy, 0.0]);
+    }
+
+    if let Some(loads) = opts.loads.as_ref() {
+        // Point loads and bolts act only if they land on an active column.
+        let column_at = |px: f64, py: f64| -> Option<usize> {
+            let fi = (px - ax0) / dx;
+            let fj = (py - ay0) / dy;
+            let inside = |f: f64, n: usize| f >= -1e-9 && f <= n as f64 + 1e-9;
+            if !inside(fi, nx) || !inside(fj, ny) {
+                return None;
+            }
+            let i = (fi.max(0.0) as usize).min(nx - 1);
+            let j = (fj.max(0.0) as usize).min(ny - 1);
+            cell_col[i * ny + j]
+        };
+        for pl in &loads.patch_loads {
+            let dir = pl.unit_direction_xyz();
+            for i in 0..n_cols {
+                let mag = pl.pressure_at(grid.x[i], grid.y[i]) * grid.d_a[i];
+                if mag != 0.0 {
+                    let point = [grid.x[i], grid.y[i], grid.z_top[i]];
+                    grid.add_force(i, false, point, [mag * dir[0], mag * dir[1], mag * dir[2]]);
+                }
+            }
+        }
+        for ptl in &loads.point_loads {
+            if let Some(k) = column_at(ptl.x, ptl.y) {
+                grid.add_force(k, false, [ptl.x, ptl.y, ptl.z], ptl.force_xyz());
+            }
+        }
+        for bolt in &loads.bolts {
+            let Some((hit_xyz, force, cap)) = bolt.intersect_surface(&grid.surface, 65) else {
+                continue;
+            };
+            let Some(col) = column_at(hit_xyz[0], hit_xyz[1]) else {
+                continue;
+            };
+            let kind = bolt.support_type.kind.clone();
+            let passive = bolt.support_type.application == "passive";
+            // Micropile forces follow the sliding direction: `orient` adds them.
+            let force = if kind == "micropile" {
+                [0.0; 3]
+            } else {
+                grid.add_force(col, passive, hit_xyz, force);
+                force
+            };
+            grid.support_hits.push(SupportHit3D {
+                label: bolt.label.clone(),
+                hit_xyz,
+                force_xyz_kn: force,
+                capacity_kn: cap,
+                application: bolt.support_type.application.clone(),
+                kind,
+                col_idx: col,
+            });
+        }
+    }
+
+    grid.orient(az_deg);
+    Ok(grid)
 }

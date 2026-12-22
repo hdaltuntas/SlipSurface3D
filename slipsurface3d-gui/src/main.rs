@@ -1,4 +1,5 @@
 mod app;
+mod history;
 mod viewport;
 
 use eframe::egui;

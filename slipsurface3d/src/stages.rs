@@ -70,37 +70,21 @@ pub fn stage_project(project: &Project3D, n_stages: usize) -> Result<Project3D, 
                 ground.clone(),
                 format!("Ground before {}", stage.name),
             );
-            if !staged.profile_regions.is_empty() {
-                let fill_material = if stage.fill_material.is_empty() {
-                    staged
-                        .materials
-                        .first()
-                        .map(|m| m.name.clone())
-                        .unwrap_or_default()
-                } else {
-                    stage.fill_material.clone()
-                };
-                staged.stage_fills.push((fill_material, old_top));
+            let fill_material = if !stage.fill_material.is_empty() {
+                stage.fill_material.clone()
+            } else if staged.profile_regions.is_empty() {
+                layers
+                    .first()
+                    .map(|l| l.0.clone())
+                    .ok_or_else(|| format!("Stage '{}': the model has no layers.", stage.name))?
             } else {
-                if layers.is_empty() {
-                    return Err(format!("Stage '{}': the model has no layers.", stage.name));
-                }
-                let new_top = HorizonSurface::from_grid(
-                    xs.clone(),
-                    ys.clone(),
-                    new_ground.clone(),
-                    format!("{} top", stage.name),
-                );
-                let fill_material = if stage.fill_material.is_empty() {
-                    layers[0].0.clone()
-                } else {
-                    stage.fill_material.clone()
-                };
-                let base_mat = layers[0].0.clone();
-                let mut new_layers = vec![(fill_material, new_top), (base_mat, old_top)];
-                new_layers.extend(layers.iter().skip(1).cloned());
-                layers = new_layers;
-            }
+                staged
+                    .materials
+                    .first()
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default()
+            };
+            staged.stage_fills.push((fill_material, old_top));
             ground = new_ground;
         } else {
             for i in 0..nx {
