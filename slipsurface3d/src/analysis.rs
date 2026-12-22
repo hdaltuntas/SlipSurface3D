@@ -213,7 +213,7 @@ pub fn report_text_3d(project: &Project3D, res: &AnalysisResults3D) -> String {
     let cols = &res.columns;
     let mut lines = vec![
         format!(
-            "SlipSurfaceIQ-3D Engineering Summary — {}",
+            "SlipSurface3D Engineering Summary — {}",
             project.summary.title
         ),
         "=".repeat(72),

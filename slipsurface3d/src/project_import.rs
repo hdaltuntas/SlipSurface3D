@@ -1,4 +1,4 @@
-//! Import a 2D SlipSurfaceIQ-LE (`.slp.json`) project and extrude it along Y.
+//! Import a 2D SlipSurface2D (`.slp.json`) project and extrude it along Y.
 
 use std::path::Path;
 

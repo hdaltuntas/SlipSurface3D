@@ -1,6 +1,6 @@
 # Release Notes
 
-## Unreleased
+## 0.1.1 — Bug fixes & SlipSurface3D rename
 
 Results change for models that use any of the following; re-run them:
 
@@ -12,10 +12,13 @@ Results change for models that use any of the following; re-run them:
   design factors on supports sharing a name, borehole pinch-outs and borehole water levels,
   fills placed in excavations, F3D/F2D (2D section includes supports and point loads), 2D import
   of tension cracks and right-to-left distributed loads, DXF and dense-point terrain import.
+- **SHANSEP `su_min`** is now a lower bound (`max(su_min, S·OCR^m·σ'v)`) rather than an additive
+  offset.
 - **Reliability** no longer adds a random `kh` to static models.
 
 Other fixes:
 
+- Renamed the application and report/export headers to **SlipSurface3D**.
 - Project files with an unreadable section, and references to unknown materials, are reported
   instead of silently replaced; renaming or removing a material updates its references.
 - Undo covers every edit; stale results are cleared; Save no longer targets a previous file.
@@ -24,7 +27,7 @@ Other fixes:
 
 ## 0.1.0 — Rust / egui port
 
-- Complete Rust port of the SlipSurfaceIQ-3D core:
+- Complete Rust port of the SlipSurface3D core:
   - Method of Columns discretisation and seven 3D LEM solvers
   - 12 material models, Eurocode 7 design factors, loads, reinforcement and weak layers
   - Ellipsoid, sphere, composite weak-plane, weak-layer-clipped, spline-patch, rock-wedge and

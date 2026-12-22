@@ -1,4 +1,4 @@
-//! egui desktop application for SlipSurfaceIQ-3D.
+//! egui desktop application for SlipSurface3D.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1044,7 +1044,7 @@ impl App {
                     }
                 });
                 ui.menu_button("Help", |ui| {
-                    if ui.button("About SlipSurfaceIQ-3D…").clicked() {
+                    if ui.button("About SlipSurface3D…").clicked() {
                         self.show_about = true;
                         ui.close_menu();
                     }
@@ -3058,10 +3058,10 @@ impl App {
 
     fn draw_about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
-        egui::Window::new("About SlipSurfaceIQ-3D").open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Window::new("About SlipSurface3D").open(&mut open).resizable(false).show(ctx, |ui| {
             ui.heading(format!("{} v{}", slipsurface3d::APP_NAME, slipsurface3d::VERSION));
             ui.label("Three-dimensional limit-equilibrium slope stability analysis (Method of Columns).");
-            ui.label("Rust port of the original Python/SlipSurfaceIQ-3D codebase.");
+            ui.label("Rust port of the original Python/SlipSurface3D codebase.");
             ui.separator();
             ui.label("Solvers: 3D Ordinary, Bishop, Janbu, Spencer, GLE/Morgenstern-Price, Cheng & Yip.");
             ui.label("Search: Cuckoo Search / PSO + Nelder-Mead + multi-scale SAO.");

@@ -573,3 +573,31 @@ fn an_unsolved_method_reports_no_lambda() {
     let r = LEMResult3D::nan("spencer", 0.0, "x");
     assert!(r.lam.is_nan() && r.m_alpha_min.is_nan());
 }
+
+#[test]
+fn shansep_su_min_is_a_floor_not_an_additive_offset() {
+    let mat = MaterialSpec3D {
+        model: "SH".into(),
+        shansep_s: 0.25,
+        shansep_m: 0.8,
+        ocr: 2.0,
+        ocr_bottom: 2.0,
+        shansep_su_min: 15.0,
+        ..soil("Clay")
+    }
+    .to_material();
+    // S * OCR^m = 0.25 * 2^0.8 ≈ 0.435275
+    // At σ'v = 10 kPa -> 4.35 kPa < 15 kPa (floor governs: 15.0)
+    // At σ'v = 100 kPa -> 43.53 kPa > 15 kPa (SHANSEP governs: 43.5275, without +15)
+    let sigma_v = [10.0, 100.0];
+    let (c, tp) = mat.strength(&[50.0, 50.0], None, Some(&sigma_v), None);
+    let expected_high = 0.25 * 2.0_f64.powf(0.8) * 100.0;
+    assert!((c[0] - 15.0).abs() < 1e-12, "low-stress su = {}", c[0]);
+    assert!(
+        (c[1] - expected_high).abs() < 1e-12,
+        "high-stress su = {} (expected {})",
+        c[1],
+        expected_high
+    );
+    assert_eq!(tp, vec![0.0, 0.0]);
+}

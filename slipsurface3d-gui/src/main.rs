@@ -97,11 +97,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([980.0, 620.0])
-            .with_title("SlipSurfaceIQ-3D — Rust / egui"),
+            .with_title("SlipSurface3D — Rust / egui"),
         ..Default::default()
     };
     eframe::run_native(
-        "SlipSurfaceIQ-3D",
+        "SlipSurface3D",
         options,
         Box::new(move |cc| {
             let mut app = app::App::new(cc);

@@ -27,7 +27,7 @@ fn triangles_of(mesh: &MeshData) -> Vec<[[f64; 3]; 3]> {
 }
 
 pub fn export_obj_mesh(path: &Path, meshes: &[(&str, MeshData)]) -> Result<(), String> {
-    let mut lines = vec!["# SlipSurfaceIQ-3D Wavefront OBJ Export".to_string()];
+    let mut lines = vec!["# SlipSurface3D Wavefront OBJ Export".to_string()];
     let mut offset = 1usize;
     for (name, mesh) in meshes {
         if mesh.vertices.is_empty() || mesh.triangles.is_empty() {
@@ -145,7 +145,7 @@ pub fn export_stl_mesh(
     }
     if binary {
         let mut out = Vec::with_capacity(84 + 50 * tris.len());
-        let header = b"SlipSurfaceIQ-3D Binary STL Export";
+        let header = b"SlipSurface3D Binary STL Export";
         let mut hdr = [0u8; 80];
         hdr[..header.len()].copy_from_slice(header);
         out.extend_from_slice(&hdr);

@@ -303,7 +303,12 @@ impl Material3D {
                     } else {
                         *ocr
                     };
-                    c[i] = su_min + s_ratio * ocr_loc.powf(*m_exp) * sv;
+                    let shansep = if ocr_loc > 0.0 {
+                        s_ratio * ocr_loc.powf(*m_exp) * sv
+                    } else {
+                        0.0
+                    };
+                    c[i] = shansep.max(*su_min).max(0.0);
                 }
             }
             MaterialKind::AnisotropicBedding {

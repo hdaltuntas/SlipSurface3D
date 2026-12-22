@@ -1,8 +1,8 @@
-# SlipSurfaceIQ-3D
+# SlipSurface3D
 
 **Three-Dimensional Limit-Equilibrium Slope Stability Analysis — Rust + egui**
 
-`SlipSurfaceIQ-3D` is a 3D companion for rotational, ellipsoidal, multi-plane rock-wedge,
+`SlipSurface3D` is a 3D companion for rotational, ellipsoidal, multi-plane rock-wedge,
 composite weak-seam and SAO spline-bowl slope stability analysis. This repository contains the
 Rust port of the original Python/PyVista/PySide6 application, with a native `egui` desktop UI.
 
@@ -125,7 +125,7 @@ calculations or software. The program is provided without warranty.
 
 Copyright © 2026 Hasan Deniz Altuntaş.
 
-SlipSurfaceIQ-3D is free software: you can redistribute it and/or modify it under the terms of the
+SlipSurface3D is free software: you can redistribute it and/or modify it under the terms of the
 [GNU Affero General Public License](LICENSE) as published by the Free Software Foundation, either
 version 3 of the License, or (at your option) any later version. If you modify the program and make
 it available to users over a network (for example as a server or web service), the AGPL requires you

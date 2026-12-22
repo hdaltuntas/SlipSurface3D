@@ -1,4 +1,4 @@
-//! SlipSurfaceIQ-3D — three-dimensional limit-equilibrium slope stability.
+//! SlipSurface3D — three-dimensional limit-equilibrium slope stability.
 //!
 //! Rust port of the Python `slipsurface3d` package.  The Method of Columns
 //! discretises the sliding mass into vertical prisms and solves the usual
@@ -25,5 +25,5 @@ pub mod stages;
 
 pub use project_model::{Project3D, ProjectSummary3D};
 
-pub const APP_NAME: &str = "SlipSurfaceIQ-3D";
-pub const VERSION: &str = "0.1.0";
+pub const APP_NAME: &str = "SlipSurface3D";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
